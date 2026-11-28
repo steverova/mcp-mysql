@@ -32,7 +32,7 @@ const transporte = new StdioClientTransport({
     MCP_MYSQL_NO_BROWSER: "1",
     MCP_MYSQL_LANG: "en",
     MCP_MYSQL_STORE: STORE,
-    MCP_MYSQL_SESSION_TTL_SECONDS: "1",
+    MCP_MYSQL_SESSION_TTL_SECONDS: "2",
     MCP_MYSQL_AUDIT_LOG: "off",
   },
 });
@@ -187,8 +187,8 @@ check(
   afterConfirm.txt.slice(0, 70),
 );
 
-// Sliding session TTL: with a 1 s limit, inactivity closes the session.
-await sleep(1300);
+// Sliding session TTL: with a 2 s limit, inactivity closes the session.
+await sleep(2300);
 const expired = await callCli("list_tables", {});
 check(
   "the session confirmation expires after inactivity",
