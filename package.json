@@ -1,8 +1,18 @@
 {
   "name": "mcp-mysql",
-  "version": "2.5.0",
+  "version": "2.6.0",
   "private": true,
   "description": "MySQL MCP server: multiple connections, cross-platform, two-step confirmed writes",
+  "license": "MIT",
+  "author": "Steve Rova",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/steverova/mcp-mysql.git"
+  },
+  "homepage": "https://github.com/steverova/mcp-mysql#readme",
+  "bugs": {
+    "url": "https://github.com/steverova/mcp-mysql/issues"
+  },
   "type": "module",
   "main": "src/index.js",
   "bin": {
@@ -19,13 +29,18 @@
     "build": "node scripts/build.mjs",
     "build:all": "node scripts/build.mjs --all",
     "test": "node test/handshake.mjs",
+    "test:config": "node test/config.mjs",
+    "test:prompt": "node test/prompt.mjs",
+    "test:locales": "node test/locales.mjs",
     "test:classify": "node test/classify.mjs",
     "test:store": "node test/store.mjs",
     "test:form": "node test/webform.mjs",
     "test:reload": "node test/reload.mjs",
     "test:opencode": "node test/opencode.mjs",
+    "test:binary": "node test/binary.mjs",
     "test:live": "node test/live.mjs",
-    "test:all": "node test/classify.mjs && node test/handshake.mjs && node test/store.mjs && node test/webform.mjs && node test/reload.mjs && node test/opencode.mjs"
+    "test:docker": "bash scripts/test-docker.sh",
+    "test:all": "node test/config.mjs && node test/prompt.mjs && node test/locales.mjs && node test/classify.mjs && node test/handshake.mjs && node test/store.mjs && node test/webform.mjs && node test/reload.mjs && node test/opencode.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.1",

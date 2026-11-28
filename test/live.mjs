@@ -7,12 +7,17 @@
  *
  *   MCP_MYSQL_STORE=/path/to/connections.json [MCP_MYSQL_CONNECTION=name] npm run test:live
  *
+ * Or, with nothing installed locally:
+ *
+ *   npm run test:docker
+ *
  * It creates a view, a function and a procedure named mcp_live_* inside the
  * database and removes them at the end (also on failure). Nothing else is
  * touched, but run it against a development database, not production.
  */
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -104,6 +109,63 @@ try {
     "search_schema finds columns by name",
     Array.isArray(foundColumn.columns) && foundColumn.columns.length > 0,
     foundColumn.columns?.[0]?.name,
+  );
+
+  const systemNames = new Set(["mysql", "information_schema", "performance_schema", "sys"]);
+  const rowsOf = (result) => [
+    ...(result.tables || []),
+    ...(result.columns || []),
+    ...(result.routines || []),
+    ...(result.triggers || []),
+  ];
+  const hiddenSystem = (await call("search_schema", { term: "columns" })).json();
+  check(
+    "search_schema skips system schemas by default",
+    rowsOf(hiddenSystem).every((row) => !systemNames.has(row.dbSchema)),
+    rowsOf(hiddenSystem).map((row) => row.dbSchema).slice(0, 4).join(", "),
+  );
+  const shownSystem = (await call("search_schema", { term: "columns", include_system: true })).json();
+  check(
+    "search_schema includes system schemas with include_system",
+    rowsOf(shownSystem).some((row) => systemNames.has(row.dbSchema)),
+  );
+
+  const limited = await call("query_read", {
+    sql: "SELECT * FROM clientes ORDER BY id",
+    max_rows: 1,
+  });
+  check(
+    "query_read truncates the result to max_rows",
+    !limited.isError && limited.json().rows === 1 && limited.json().truncated === true,
+    JSON.stringify({ rows: limited.json().rows, truncated: limited.json().truncated }),
+  );
+
+  // The full-table guard must not be fooled by a literal that contains "where".
+  const literalWhere = await call("propose_write", {
+    sql: "UPDATE clientes SET nombre = 'sin where'",
+  });
+  check(
+    "propose_write flags a full-table update hidden by a literal",
+    (literalWhere.json().warnings || []).some((warning) => /without WHERE|WHOLE table/.test(warning)),
+    literalWhere.txt.slice(0, 80),
+  );
+  const blockedFullTable = await call("confirm_write", {
+    sql: "UPDATE clientes SET nombre = 'sin where'",
+    token: literalWhere.json().token,
+  });
+  check(
+    "confirm_write still requires allow_full_table",
+    blockedFullTable.isError && /allow_full_table/.test(blockedFullTable.txt),
+    blockedFullTable.txt.slice(0, 80),
+  );
+
+  const cteDelete = await call("propose_write", {
+    sql: "WITH c AS (SELECT 1) DELETE FROM mcp_live_mig",
+  });
+  check(
+    "a CTE does not hide a full-table DELETE",
+    (cteDelete.json().warnings || []).some((warning) => /without WHERE|WHOLE table/.test(warning)),
+    cteDelete.txt.slice(0, 80),
   );
 
   const tables = (await call("list_tables")).json();
@@ -222,6 +284,22 @@ try {
   check("export_schema includes routines with DELIMITER", /DELIMITER ;;/.test(dump.ddl || ""));
   check("export_schema counts views", dump.objects?.views >= 1, String(dump.objects?.views));
 
+  // The dump must be accepted back by propose_script (DELIMITER-aware splitter).
+  const roundTrip = await call("propose_script", { script: dump.ddl, reason: "round trip" });
+  check(
+    "export_schema output is accepted by propose_script",
+    !roundTrip.isError && roundTrip.json().statements > 0,
+    roundTrip.txt.slice(0, 90),
+  );
+  check(
+    "the round-trip plan has no DELIMITER directive",
+    (roundTrip.json().plan || []).every((item) => !/^DELIMITER/i.test(item.statement)),
+  );
+  check(
+    "the round-trip plan keeps the session SET statements",
+    (roundTrip.json().plan || []).some((item) => /^SET FOREIGN_KEY_CHECKS/i.test(item.statement)),
+  );
+
   // Migraciones: varios statements con una sola confirmación.
   const script = [
     "CREATE TABLE mcp_live_mig (id INT PRIMARY KEY, v VARCHAR(20) NULL)",
@@ -264,6 +342,52 @@ try {
 
   const scriptReuse = await call("confirm_script", { script, token: scriptProposal.json().token });
   check("a script token is single-use", scriptReuse.isError && /token/.test(scriptReuse.txt));
+
+  // One connection for the whole script: a temporary table created by the
+  // first statement must be visible to the second one.
+  const sessionScript =
+    "CREATE TEMPORARY TABLE mcp_live_tmp (a INT); INSERT INTO mcp_live_tmp (a) VALUES (1)";
+  const sessionProposal = await call("propose_script", { script: sessionScript });
+  const sessionDone = await call("confirm_script", {
+    script: sessionScript,
+    token: sessionProposal.json().token,
+  });
+  check(
+    "confirm_script runs every statement on the same connection",
+    !sessionDone.isError && sessionDone.json().executed === 2,
+    sessionDone.txt.slice(0, 80),
+  );
+  const tempAfter = await call("query_read", { sql: "SELECT * FROM mcp_live_tmp" });
+  check(
+    "the session (and its temporary table) is discarded afterwards",
+    tempAfter.isError && /doesn't exist|no existe/i.test(tempAfter.txt),
+    tempAfter.txt.slice(0, 80),
+  );
+
+  // A session SET must not leak into another pooled connection.
+  const setProposal = await call("propose_write", { sql: "SET @mcp_live_var = 42" });
+  const setDone = await call("confirm_write", {
+    sql: "SET @mcp_live_var = 42",
+    token: setProposal.json().token,
+  });
+  check("a session SET runs through propose/confirm", !setDone.isError, setDone.txt.slice(0, 70));
+  const varRead = await call("query_read", { sql: "SELECT @mcp_live_var AS v" });
+  check(
+    "the session variable does not leak",
+    varRead.json().data?.[0]?.v === null,
+    JSON.stringify(varRead.json().data?.[0]),
+  );
+
+  // All-DML scripts run in a transaction and roll back together.
+  const txScript =
+    "INSERT INTO mcp_live_t (id, v) VALUES (10, 1); INSERT INTO mcp_live_t (id, v) VALUES (10, 2)";
+  const txProposal = await call("propose_script", { script: txScript });
+  check("an all-DML script is transactional", txProposal.json().transactional === true);
+  const txDone = await call("confirm_script", { script: txScript, token: txProposal.json().token });
+  check("the second statement fails", txDone.json().failedAt === 2, String(txDone.json().failedAt));
+  check("the transaction is rolled back", txDone.json().rolledBack === true);
+  const txCount = await call("query_read", { sql: "SELECT COUNT(*) AS n FROM mcp_live_t WHERE id = 10" });
+  check("the rolled-back insert left nothing", Number(txCount.json().data?.[0]?.n) === 0, String(txCount.json().data?.[0]?.n));
 
   const readOnlyScript = await call("propose_script", { script: "CREATE TABLE mcp_live_x (a INT); SELECT 1" });
   check(
@@ -338,8 +462,18 @@ try {
     routine.json().note?.slice(0, 50),
   );
 
-  const forbidden = await call("validate_sql", { sql: "SET NAMES utf8mb4" });
-  check("validate_sql rejects statements outside the allow-list", forbidden.isError, forbidden.txt.slice(0, 60));
+  const sessionSet = await call("validate_sql", { sql: "SET NAMES utf8mb4" });
+  check(
+    "validate_sql accepts a session SET as a write",
+    !sessionSet.isError && sessionSet.json().kind === "write" && sessionSet.json().executableWith === "propose_write",
+    sessionSet.txt.slice(0, 70),
+  );
+  const forbidden = await call("validate_sql", { sql: "SET GLOBAL sql_mode = ''" });
+  check(
+    "validate_sql rejects SET GLOBAL",
+    forbidden.isError && /Only session SET/.test(forbidden.txt),
+    forbidden.txt.slice(0, 70),
+  );
 
   // Errores claros.
   const missing = await call("show_create", { type: "table", name: "no_existe_123" });
@@ -347,6 +481,59 @@ try {
 
   const badType = await call("show_create", { type: "database", name: "x" });
   check("show_create validates the object type", badType.isError);
+
+  // Read timeout: a second server with a 1 s limit. The heavy self-join cannot
+  // finish in one second, and the pool must recover afterwards.
+  const timeoutTransport = new StdioClientTransport({
+    command: process.execPath,
+    args: [path.join(ROOT, "src", "index.js")],
+    cwd: ROOT,
+    stderr: "pipe",
+    env: {
+      ...process.env,
+      MYSQL_QUERY_TIMEOUT_MS: "1000",
+      MCP_MYSQL_STORE: path.join(os.tmpdir(), "mcp-mysql-test", "live-timeout.json"),
+    },
+  });
+  const timeoutClient = new Client({ name: "timeout-test", version: "1.0.0" });
+  await timeoutClient.connect(timeoutTransport);
+
+  const tcall = async (name, args = {}) => {
+    const result = await timeoutClient.callTool({ name, arguments: args });
+    const txt = (result.content || []).map((c) => c.text).join("\n");
+    return {
+      isError: Boolean(result.isError),
+      txt,
+      json: () => {
+        try {
+          return JSON.parse(txt);
+        } catch {
+          return {};
+        }
+      },
+    };
+  };
+
+  try {
+    await tcall("confirm_connection", {});
+    const slow = await tcall("query_read", {
+      sql: "SELECT COUNT(*) FROM information_schema.columns a, information_schema.columns b, information_schema.columns c",
+    });
+    check(
+      "a runaway read is cancelled",
+      slow.isError && /cancelled after 1s/i.test(slow.txt),
+      slow.txt.slice(0, 90),
+    );
+
+    const recovered = await tcall("query_read", { sql: "SELECT 1 AS ok" });
+    check(
+      "the pool recovers after a cancelled read",
+      !recovered.isError && String(recovered.json().data?.[0]?.ok) === "1",
+      recovered.txt.slice(0, 70),
+    );
+  } finally {
+    await timeoutClient.close();
+  }
 } finally {
   for (const sql of cleanup) {
     const proposal = await call("propose_write", { sql, reason: "live test cleanup" });

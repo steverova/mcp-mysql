@@ -49,6 +49,9 @@ Open a new terminal and check:
 mysql-mcp version
 ```
 
+> **Tests:** `npm run test:all` needs no database. `npm run test:docker` starts a disposable MySQL
+> 8.4 container, runs the live suite against it and removes everything afterwards.
+
 Then register the server in OpenCode. No JSON editing needed:
 
 ```powershell
@@ -57,8 +60,11 @@ mysql-mcp opencode --project  # only for the current project
 mysql-mcp opencode --dry-run  # show what it would change
 ```
 
-It writes `mcp.mysql`, sets the write permissions to `ask`, keeps the rest of your configuration
-and leaves an `opencode.json.bak-<date>` backup. If it was already there, nothing changes.
+It detects the configuration format: OpenCode V2 uses `mcp.servers.mysql` and an ordered
+`permissions` array with `ask` for every write/credential/connection action; an old V1 file keeps the
+legacy `mcp.mysql` + `permission` shape (force it with `--v1`, or migrate with `--v2`). The rest of
+your configuration is preserved and an `opencode.json.bak-<date>` backup is written. V2 applies the
+change live; V1 needs a restart. If it was already there, nothing changes.
 
 > **Development alternative:** `npm install && npm link` installs the same command running on Node
 > instead of the binary.
@@ -126,7 +132,8 @@ mysql-mcp doctor --all      # test them all
 ### One line
 
 ```
-download → place → (PATH) → mysql-mcp add → mysql-mcp doctor → mysql-mcp opencode → restart → "yes, continue"
+download → place → (PATH) → mysql-mcp add → mysql-mcp doctor → mysql-mcp opencode → "yes, continue"
+# OpenCode V2 applies the registration live; restart only on V1.
 ```
 
 ---
@@ -177,7 +184,8 @@ At startup the server assumes nothing: the first data operation is refused and r
 connection that was left selected. You answer:
 
 - "yes" → the agent calls `confirm_connection` and continues.
-- "use production" → it switches and confirms.
+- "use production" → it switches with `use_connection`, then asks again and only confirms after you
+  agree (`confirm_connection`). Switching does not open the data session on its own.
 
 It is asked once per process; restarting OpenCode asks again.
 
@@ -188,7 +196,7 @@ It is asked once per process; restarting OpenCode asks again.
 | "which connections do I have?" | `list_connections` |
 | "which database are you on?" | `connection_info` |
 | "yes, continue" | `confirm_connection` |
-| "connect to production" | `use_connection` |
+| "connect to production" | `use_connection` then `confirm_connection` |
 | "use local but the orders database" | `use_connection` with `database` |
 | "add a new connection" | `save_connection` → browser |
 | "delete the old connection" | `remove_connection` (asks for confirmation) |
@@ -217,7 +225,9 @@ Every data tool accepts `connection`:
 ## 4. Reading
 
 Allowed: `SELECT`, `SHOW`, `DESCRIBE`, `EXPLAIN`. They run in a `READ ONLY` transaction with a row
-limit (`MYSQL_MAX_ROWS`, 200 by default).
+limit (`MYSQL_MAX_ROWS`, 200 by default) applied on the server (`sql_select_limit`), so a huge table
+is never buffered in memory. A read that exceeds `MYSQL_QUERY_TIMEOUT_MS` (30 s by default) is
+cancelled.
 
 ```sql
 SELECT id, name, email FROM customers
@@ -256,7 +266,8 @@ best effort; stored routines cannot be prepared at all (`valid: null`).
 `SELECT` and reports real timings (it is still read-only, but it does execute the query).
 
 `export_schema` is the fastest way to give an agent the shape of a database, or to commit the schema
-to git:
+to git. Its output can be fed back to `propose_script` (it understands `DELIMITER` and `SET`), in
+dependency order: tables, routines, views, triggers and events.
 
 ```sql
 -- shop
@@ -433,7 +444,7 @@ mysql-mcp doctor
 "which connections are there?"  → list_connections
 "which database are you on?"    → connection_info
 "yes, continue"                 → confirm_connection
-"connect to sales"              → use_connection
+"connect to sales"              → use_connection + confirm_connection
 "create the orders table"       → propose_write + confirm_write
 ```
 
@@ -443,4 +454,6 @@ mysql-mcp doctor
 | `query_read` | No (`READ ONLY` transaction) |
 | `propose_write` | **No** (returns a token) |
 | `confirm_write` | Yes (only with a valid token) |
-| `save_connection`, `use_connection`, `confirm_connection`, `remove_connection`, `reset_credentials` | No (configuration) |
+| `propose_script` | **No** (returns a token) |
+| `confirm_script` | Yes (only with a valid token; one transaction for all-DML scripts) |
+| `save_connection`, `use_connection`, `confirm_connection`, `remove_connection`, `reset_credentials` | No (configuration, gated by `ask`) |

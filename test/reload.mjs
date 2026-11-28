@@ -56,7 +56,7 @@ check("starts with no connections", /"total": 0/.test(before.text));
 upsertConnection(
   "cli_local",
   { host: "127.0.0.1", port: 3306, user: "mcp", password: "x", database: "demo", ssl: false },
-  { activar: true },
+  { activate: true },
 );
 await sleep(1800);
 

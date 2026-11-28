@@ -50,7 +50,8 @@ mysql-mcp doctor       # verify it connects
 mysql-mcp opencode     # register the MCP in OpenCode
 ```
 
-Restart OpenCode. The first time it touches data it asks:
+With OpenCode V2 the registration is applied live; restart only if you are still on V1. The first
+time it touches data it asks:
 
 ```
 Current DB: local → local@127.0.0.1:3306/demo
@@ -74,10 +75,14 @@ Answer yes and it calls `confirm_connection`. Nothing runs before you confirm.
 | `mysql-mcp use [name]` | Activate one (no name: picker) |
 | `mysql-mcp remove [name]` | Delete one (no name: picker) |
 | `mysql-mcp doctor [--all]` | Test connections |
-| `mysql-mcp opencode` | Register in OpenCode; `--project` for one project, `--dry-run` to preview |
+| `mysql-mcp opencode` | Register in OpenCode; `--project`, `--dry-run`, `--v1` / `--v2` to force the format |
 | `mysql-mcp path` | Where connections are stored |
 
 `add --tui` uses a terminal wizard instead of the browser. `remove --all` deletes everything.
+
+On OpenCode V2 the registration writes the server under `mcp.servers.mysql` with `codemode: false`
+(tools exposed directly, matching the permission rules) and a 120 s execution timeout. Remove
+`codemode` from the entry if you prefer Code Mode.
 
 ## In OpenCode
 
@@ -86,7 +91,7 @@ Answer yes and it calls `confirm_connection`. Nothing runs before you confirm.
 | "which connections do I have?" | `list_connections` |
 | "which database are you on?" | `connection_info` |
 | "yes, continue" | `confirm_connection` |
-| "connect to sales" | `use_connection` |
+| "connect to sales" | `use_connection` then `confirm_connection` |
 | "show me the tables / the views" | `list_tables` (`type=table|view`) |
 | "where is the column `email`?" | `search_schema` |
 | "give me the DDL of `clientes`" | `show_create` |
@@ -133,7 +138,9 @@ validate_sql({ sql })                syntax, tables, columns and the plan: nothi
 ```
 
 `export_schema` is the one to hand to an agent (or to commit): it emits `CREATE TABLE`, `CREATE
-VIEW`, routines, triggers and events with `DELIMITER ;;` where a body needs it.
+VIEW`, routines, triggers and events with `DELIMITER ;;` where a body needs it. The result is
+accepted directly by `propose_script` (the splitter understands `DELIMITER`), so a dump can be
+re-applied without going line by line.
 
 ### Writes take two steps
 
@@ -144,7 +151,8 @@ confirm_write(sql, token)  ->  { status: "EXECUTED", affected: N }
 ```
 
 The token is single-use, expires after 300 s, is bound to the statement **and its literals** and the
-connection, and `UPDATE`/`DELETE` without `WHERE` needs `allow_full_table=true`.
+connection, and `UPDATE`/`DELETE` without `WHERE` needs `allow_full_table=true`. The guard looks
+at top-level SQL: a `where` inside a string or a CTE does not hide a whole-table mutation.
 
 ### Stored routines, views and indexes
 
@@ -167,11 +175,12 @@ confirm_script(script, token)  ->  { executed: N, results: [...], failedAt }
 
 Each statement is classified on its own (a read inside the script is rejected), semicolons inside
 string literals or `BEGIN ... END` bodies are not treated as separators, and execution stops at the
-first error telling you exactly where. DDL cannot be rolled back, so the proposal always says so.
-`MYSQL_MAX_SCRIPT_STATEMENTS` (100 by default) caps the size.
-
-A whole `DELIMITER`-style dump still has to be applied line by line (`export_schema` gives you the
-script; `show_create` the pieces).
+first error telling you exactly where. Every statement runs on **the same connection**, so `SET`,
+`USE` and temporary tables keep their state across the script. When every statement is DML the whole
+script runs in one transaction and rolls back together on error; DDL cannot be rolled back, so the
+proposal says so. `DELIMITER` directives are honoured, and `MYSQL_MAX_SCRIPT_STATEMENTS` (100 by
+default) caps the size. The connection is discarded afterwards, so `SET`/`USE` and temporary
+tables cannot leak into later queries.
 
 ---
 
@@ -185,7 +194,10 @@ running as your user can read it, and it lands in backups. Mitigate it with a le
 user (`SELECT, INSERT, UPDATE, DELETE` on your schema only), or skip the file entirely with
 `MYSQL_USER` / `MYSQL_PASSWORD` environment variables.
 
-`MYSQL_WRITE_ENABLED=false` makes everything read-only.
+TLS certificates are **verified** by default. For a self-signed server set `MYSQL_SSL_VERIFY=false`
+(or `sslVerify:false` in the connection) and pin the CA with `MYSQL_SSL_CA` (PEM text or a path).
+`MYSQL_WRITE_ENABLED=false` makes everything read-only, and `MYSQL_QUERY_TIMEOUT_MS` (30 s by
+default) cancels runaway reads.
 
 ## Language
 
@@ -201,16 +213,19 @@ Only needed if you want to modify the code:
 ```bash
 npm install
 npm link          # same `mysql-mcp` command, running on Node
-npm run test:all  # protocol, classifier, store, form and OpenCode config: no MySQL needed
-npm run test:live # integration against a real database (views, routines, EXPLAIN; cleans up)
-npm run build     # rebuild the binary for your platform
+npm run test:all    # config, i18n, classifier, protocol, store, form and OpenCode config: no MySQL needed
+npm run test:live   # integration against a real database (views, routines, EXPLAIN; cleans up)
+npm run test:docker # starts MySQL 8.4 in Docker, runs test:live and removes it
+npm run build       # rebuild the binary for your platform
 ```
 
 For `test:live`, either export `MYSQL_USER` / `MYSQL_PASSWORD` / `MYSQL_DATABASE`, or point
 `MCP_MYSQL_STORE` at a `connections.json`. Run it against a development database: it creates and
-drops `mcp_live_*` objects.
+drops `mcp_live_*` objects. `npm run test:docker` does all of that with a disposable MySQL 8.4
+container (port 3307) and the seed in `test/docker/init.sql`.
 
 ## More
 
 - [`USAGE.md`](USAGE.md) — step-by-step guide (Spanish, more detail)
+- `LICENSE` — MIT
 - `mysql-mcp opencode --dry-run` — see exactly what would change in your OpenCode config

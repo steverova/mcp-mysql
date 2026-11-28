@@ -1,0 +1,25 @@
+# MySQL for the live/integration tests.
+#
+#   npm run test:docker
+#
+# Uses port 3307 so it does not collide with a local MySQL on 3306.
+services:
+  mysql:
+    image: mysql:8.4
+    environment:
+      MYSQL_ROOT_PASSWORD: root-test-pass
+      MYSQL_DATABASE: mcp_test
+      MYSQL_USER: mcp
+      MYSQL_PASSWORD: mcp-test-pass
+    ports:
+      - "127.0.0.1:3307:3306"
+    command:
+      - --log-bin-trust-function-creators=1
+      - --event-scheduler=ON
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h127.0.0.1 -umcp -pmcp-test-pass --silent"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+    volumes:
+      - ./test/docker/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
