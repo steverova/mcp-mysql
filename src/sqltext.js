@@ -218,3 +218,137 @@ export function normalizeSql(sql) {
 export function quoteIdentifier(name) {
   return "`" + String(name ?? "").replace(/`/g, "``") + "`";
 }
+
+/**
+ * Splits a script into statements, honouring the mysql client DELIMITER
+ * directive. Exported dumps contain:
+ *
+ *   DELIMITER ;;
+ *   CREATE PROCEDURE ... BEGIN ...; END;;
+ *   DELIMITER ;
+ *
+ * `splitStatements` cannot handle that: it would break the routine body at
+ * the internal semicolons and leave "DELIMITER" as a statement. This splitter
+ * changes the active delimiter when it sees a DELIMITER line and ignores the
+ * directive itself, so the same dump can be fed to propose_script/confirm_script.
+ */
+export function splitScript(script) {
+  const text = String(script ?? "");
+  const parts = [];
+  let current = "";
+  let delimiter = ";";
+  let i = 0;
+  let lineStart = true;
+
+  while (i < text.length) {
+    // A DELIMITER line is only a directive between statements.
+    if (lineStart && current.trim() === "") {
+      let end = i;
+      while (end < text.length && text[end] !== "\n") end++;
+      const line = text.slice(i, end);
+      const directive = line.match(/^\s*DELIMITER\s+(\S+)\s*$/i);
+      if (directive) {
+        delimiter = directive[1];
+        i = end + 1;
+        lineStart = true;
+        continue;
+      }
+    }
+
+    const character = text[i];
+
+    if (QUOTES.has(character)) {
+      const quote = character;
+      let j = i + 1;
+      current += character;
+      while (j < text.length) {
+        const inside = text[j];
+        if (inside === "\\" && quote !== "`") {
+          current += inside;
+          if (j + 1 < text.length) current += text[j + 1];
+          j += 2;
+          continue;
+        }
+        if (inside === quote) {
+          if (text[j + 1] === quote) {
+            current += inside + inside;
+            j += 2;
+            continue;
+          }
+          current += inside;
+          j++;
+          break;
+        }
+        current += inside;
+        j++;
+      }
+      i = j;
+      lineStart = false;
+      continue;
+    }
+
+    if (character === "-" && text[i + 1] === "-") {
+      const next = text[i + 2];
+      if (next === undefined || /\s/.test(next)) {
+        let j = i;
+        while (j < text.length && text[j] !== "\n") {
+          current += text[j];
+          j++;
+        }
+        i = j;
+        lineStart = false;
+        continue;
+      }
+    }
+
+    if (character === "#") {
+      let j = i;
+      while (j < text.length && text[j] !== "\n") {
+        current += text[j];
+        j++;
+      }
+      i = j;
+      lineStart = false;
+      continue;
+    }
+
+    if (character === "/" && text[i + 1] === "*") {
+      if (text[i + 2] === "!") {
+        // Version comment: executable SQL, copy it as ordinary text.
+        current += "/*";
+        i += 2;
+        lineStart = false;
+        continue;
+      }
+      let j = i + 2;
+      while (j < text.length && !(text[j] === "*" && text[j + 1] === "/")) j++;
+      j = Math.min(text.length, j + 2);
+      current += text.slice(i, j);
+      i = j;
+      lineStart = false;
+      continue;
+    }
+
+    if (text.startsWith(delimiter, i)) {
+      parts.push(current.trim());
+      current = "";
+      i += delimiter.length;
+      lineStart = false;
+      continue;
+    }
+
+    if (character === "\n") {
+      current += character;
+      i++;
+      lineStart = true;
+      continue;
+    }
+
+    if (!/\s/.test(character)) lineStart = false;
+    current += character;
+    i++;
+  }
+
+  parts.push(current.trim());
+  return parts.filter(Boolean);
+}

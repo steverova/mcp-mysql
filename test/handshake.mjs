@@ -14,6 +14,10 @@ import { fileURLToPath } from "node:url";
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const STORE = path.join(os.tmpdir(), "mcp-mysql-test", "handshake.json");
 fs.rmSync(STORE, { force: true });
+process.env.MCP_MYSQL_STORE = STORE;
+process.env.MCP_MYSQL_LANG = "en";
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const transporte = new StdioClientTransport({
   command: process.execPath,
@@ -136,6 +140,52 @@ check("use_connection validates the name", useIt.isError && /does not exist/.tes
 
 const missingCreds = await callCli("list_tables", {});
 check("list_tables explains how to create a connection", missingCreds.isError && /save_connection/.test(missingCreds.txt), missingCreds.txt.slice(0, 70));
+
+// Session gate: use_connection switches but must NOT confirm by itself.
+const { upsertConnection, removeConnection } = await import("../src/store.js");
+upsertConnection(
+  "fake",
+  { host: "127.0.0.1", port: 1, user: "nobody", password: "", database: "demo", ssl: false },
+  { activate: true },
+);
+await sleep(1800);
+
+const reloaded = await callCli("list_connections", {});
+check("the external store change is reloaded", /fake/.test(reloaded.txt), reloaded.txt.replace(/\s+/g, " ").slice(0, 70));
+
+const gated = await callCli("list_tables", {});
+check("the gate blocks before confirmation", gated.isError && /Current DB: fake/.test(gated.txt), gated.txt.slice(0, 70));
+
+const switched = await callCli("use_connection", { name: "fake" });
+check(
+  "use_connection activates the connection",
+  !switched.isError && /"active": "fake"/.test(switched.txt),
+  switched.txt.replace(/\s+/g, " ").slice(0, 70),
+);
+check(
+  "use_connection reports that it did not confirm",
+  /"confirmedInSession": false/.test(switched.txt),
+  switched.txt.replace(/\s+/g, " ").slice(0, 70),
+);
+
+const stillGated = await callCli("list_tables", {});
+check(
+  "use_connection does not bypass the session gate",
+  stillGated.isError && /confirmed for this session/.test(stillGated.txt),
+  stillGated.txt.slice(0, 70),
+);
+
+const confirmed = await callCli("confirm_connection", { connection: "fake" });
+check("confirm_connection opens the session", !confirmed.isError && /"confirmed": true/.test(confirmed.txt));
+
+const afterConfirm = await callCli("list_tables", {});
+check(
+  "after confirmation it tries to connect instead of showing the gate",
+  afterConfirm.isError && !/confirmed for this session/.test(afterConfirm.txt),
+  afterConfirm.txt.slice(0, 70),
+);
+
+removeConnection("fake");
 
 await cliente.close();
 fs.rmSync(STORE, { force: true });

@@ -9,7 +9,8 @@
  *    if the token is valid, has not expired and matches the statement and the
  *    connection.
  *
- * There is also a UI barrier: OpenCode's `ask` permission on confirm_write.
+ * There is also a UI barrier: OpenCode's `ask` permissions on the confirmation
+ * and connection/credential tools (see `mysql-mcp opencode`).
  *
  * The process speaks MCP over stdio: NEVER write to stdout (use console.error).
  */
@@ -17,10 +18,8 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import mysql from "mysql2/promise";
-import crypto from "node:crypto";
 import fs from "node:fs";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
+import paquete from "../package.json" with { type: "json" };
 import {
   deleteStore,
   hasStoredConnections,
@@ -33,40 +32,24 @@ import {
 import { openForm } from "./webform.js";
 import { isEntryPoint } from "./cli-util.js";
 import { t } from "./i18n.js";
+import { CONFIG, bool } from "./config.js";
+import { UserError, errorHint, formatError } from "./errors.js";
+import { fail, sanitize, text } from "./values.js";
+import { classify, isUpdateWithoutWhere } from "./sql-rules.js";
+import { hashOf, mintToken, pendingTokens, purgeTokens } from "./tokens.js";
+import { createExecutor } from "./execution.js";
 import {
-  maskLiterals,
-  normalizeSql,
-  quoteIdentifier,
-  splitStatements,
-  stripComments,
-} from "./sqltext.js";
+  SYSTEM_SCHEMAS,
+  SYSTEM_SCHEMA_LIST,
+  createIntrospection,
+  explainHints,
+  likeTerm,
+} from "./introspection.js";
+import { sslOptions } from "./tls.js";
+import { normalizeSql, quoteIdentifier, splitScript } from "./sqltext.js";
 
-const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-for (const file of [
-  path.join(ROOT, ".env"),
-  path.join(process.cwd(), ".env"),
-  path.join(path.dirname(process.execPath), ".env"),
-]) {
-  try {
-    process.loadEnvFile(file);
-    break;
-  } catch {
-    // Try the next candidate.
-  }
-}
-
-const bool = (value, fallback) => {
-  if (value === undefined || value === "") return fallback;
-  return /^(1|true|yes|on)$/i.test(String(value).trim());
-};
-
-const CONFIG = {
-  maxRows: Math.max(1, Number(process.env.MYSQL_MAX_ROWS || 200)),
-  writeEnabled: bool(process.env.MYSQL_WRITE_ENABLED, true),
-  confirmTtl: Math.max(10, Number(process.env.MYSQL_CONFIRM_TTL_SECONDS || 300)),
-  connectTimeout: Math.max(1000, Number(process.env.MYSQL_CONNECT_TIMEOUT_MS || 10000)),
-  maxScriptStatements: Math.max(1, Number(process.env.MYSQL_MAX_SCRIPT_STATEMENTS || 100)),
-};
+// The tests import the classifier from this module.
+export { classify, isRoutineDefinition, isUpdateWithoutWhere } from "./sql-rules.js";
 
 /** ------------------------------------------------------------------ */
 /** Connections                                                        */
@@ -96,6 +79,8 @@ function profileFromEnv() {
     password: process.env.MYSQL_PASSWORD || "",
     database: process.env.MYSQL_DATABASE || undefined,
     ssl: bool(process.env.MYSQL_SSL, false),
+    sslCa: process.env.MYSQL_SSL_CA || undefined,
+    sslVerify: bool(process.env.MYSQL_SSL_VERIFY, true),
   };
 }
 
@@ -184,7 +169,7 @@ function getPool(solicitado) {
         user: creds.user,
         password: creds.password,
         database: creds.database || undefined,
-        ssl: creds.ssl ? { rejectUnauthorized: false } : undefined,
+        ssl: creds.ssl ? sslOptions(creds) : undefined,
         waitForConnections: true,
         connectionLimit: 4,
         maxIdle: 4,
@@ -223,8 +208,22 @@ async function openConnectionForm({ prefill, name } = {}) {
 
   activeFormOpen = true;
   try {
+    // Editing an existing connection prefills every field except the password;
+    // the form keeps the stored password if the user leaves it blank.
+    const existing = name && connections.has(name) ? connections.get(name) : null;
+    const stored = existing
+      ? {
+          host: existing.host,
+          port: existing.port,
+          user: existing.user,
+          database: existing.database,
+          ssl: Boolean(existing.ssl),
+          hasPassword: Boolean(existing.password),
+        }
+      : {};
+
     const form = await openForm({
-      prefill: { ...(prefill || {}), ...(name ? { name } : {}) },
+      prefill: { ...stored, ...(prefill || {}), ...(name ? { name } : {}) },
       connections: [...connections.keys()],
       onDone: (result) => {
         activeFormOpen = false;
@@ -258,20 +257,6 @@ async function openConnectionForm({ prefill, name } = {}) {
     activeFormOpen = false;
     throw caught;
   }
-}
-
-function errorHint(error) {
-  return (
-    {
-      ECONNREFUSED: t("mcp.hint.refused"),
-      ETIMEDOUT: t("mcp.hint.timeout"),
-      ENOTFOUND: t("mcp.hint.dns"),
-      EHOSTUNREACH: t("mcp.hint.unreachable"),
-      ER_ACCESS_DENIED_ERROR: t("mcp.hint.denied"),
-      ER_BAD_DB_ERROR: t("mcp.hint.badDb"),
-      ER_NOT_SUPPORTED_AUTH_MODE: t("mcp.hint.authMode"),
-    }[error?.code] || t("mcp.hint.generic")
-  );
 }
 
 /**
@@ -336,29 +321,6 @@ async function activateConnection(requestedName, database) {
 // Utilities
 /** ------------------------------------------------------------------ */
 
-class UserError extends Error {}
-
-function formatError(error) {
-  if (error instanceof UserError) return error.message;
-  const code = error?.code ? error.code + ": " : "";
-  return code + (error?.sqlMessage || error?.message || String(error));
-}
-
-function text(value) {
-  return {
-    content: [
-      {
-        type: "text",
-        text: typeof value === "string" ? value : JSON.stringify(value, null, 2),
-      },
-    ],
-  };
-}
-
-function fail(message) {
-  return { content: [{ type: "text", text: "ERROR: " + message }], isError: true };
-}
-
 function wrap(fn) {
   return async (args) => {
     try {
@@ -370,353 +332,20 @@ function wrap(fn) {
   };
 }
 
-function sanitize(value, depth = 0) {
-  if (value === null || value === undefined) return value;
-  if (typeof value === "bigint") return value.toString();
-  if (Buffer.isBuffer(value)) return `<buffer ${value.length} bytes>`;
-  if (value instanceof Date) return value.toISOString();
-  if (depth > 8) return "[...]";
-  if (Array.isArray(value)) return value.map((item) => sanitize(item, depth + 1));
-  if (typeof value === "object") {
-    const out = {};
-    for (const [key, item] of Object.entries(value)) out[key] = sanitize(item, depth + 1);
-    return out;
-  }
-  return value;
-}
-
-const READ_FIRST = new Set(["select", "show", "describe", "desc", "explain"]);
-const WRITE_FIRST = new Set([
-  "insert",
-  "update",
-  "delete",
-  "replace",
-  "create",
-  "alter",
-  "drop",
-  "truncate",
-  "rename",
-  "call",
-]);
-
-const SNEAKY_WRITE =
-  /\b(into\s+(out|dump)file|for\s+update|lock\s+in\s+share\s+mode|\binsert\b|\bupdate\b|\bdelete\b|\breplace\b|\bcreate\b|\balter\b|\bdrop\b|\btruncate\b|\brename\b|\bgrant\b|\brevoke\b|\bcall\b|\bload\s+data\b)\b/i;
-
-/**
- * Cabecera de una rutina almacenada (procedimiento, función, trigger o evento).
- * Admite `DEFINER = ...` y `OR REPLACE`, igual que el servidor.
- */
-const ROUTINE_HEAD =
-  /^create\s+(?:or\s+replace\s+)?(?:definer\s*=\s*(?:current_user(?:\(\))?|(?:`[^`]*`|'[^']*'|[\w$.-]+)@(?:`[^`]*`|'[^']*'|[\w$.-]+))\s+)?(procedure|function|trigger|event)\b/i;
-
-/**
- * ¿Es UNA sola definición de rutina con cuerpo `BEGIN ... END`?
- *
- * El cuerpo necesita `;` internos, así que estas sentencias se eximen del
- * chequeo de "una sentencia por llamada". Se exige que:
- *  - empiece por `CREATE [DEFINER=...] PROCEDURE|FUNCTION|TRIGGER|EVENT`;
- *  - si tiene `BEGIN`, cierre con `END` (con etiqueta opcional) y **nada**
- *    más después: un `... END; DROP TABLE x` no pasa.
- *
- * Los literales se enmascaran antes de mirar palabras clave, así que un
- * `SET x = 'BEGIN'` o un `SELECT 'a;b'` no confunden al detector.
- *
- * La conexión usa `multipleStatements: false`, así que aunque se colara algo
- * detrás del `END`, el servidor rechaza el segundo statement.
- */
-export function isRoutineDefinition(sql) {
-  const cleaned = maskLiterals(stripComments(sql)).trim().replace(/;+\s*$/, "");
-  const body = cleaned.replace(/;+\s*$/, "").trim();
-  if (!ROUTINE_HEAD.test(body)) return false;
-
-  if (!/\bbegin\b/i.test(body)) {
-    // Cuerpo de una sola sentencia (`CREATE PROCEDURE p() SELECT 1`): no debe
-    // tener `;` internos (si los tiene, es otra cosa).
-    return !body.includes(";");
-  }
-
-  // Debe terminar en END (opcionalmente con la etiqueta del bloque).
-  return /(?:^|[\s;])end\s*(?:[A-Za-z_]\w*)?$/i.test(body);
-}
-
-/**
- * Columnas de una tabla/vista que se pueden pedir con `SHOW CREATE ...`.
- * Se valida contra esta lista: el nombre de tipo nunca llega al SQL.
- */
-const SHOW_CREATE = {
-  table: "TABLE",
-  view: "VIEW",
-  procedure: "PROCEDURE",
-  function: "FUNCTION",
-  trigger: "TRIGGER",
-  event: "EVENT",
-};
-
-/** "read" | "write", o lanza UserError. */
-export function classify(rawSql) {
-  if (typeof rawSql !== "string" || !rawSql.trim()) {
-    throw new UserError(t("mcp.sql.empty"));
-  }
-
-  const cleaned = stripComments(rawSql).trim();
-  if (!cleaned) throw new UserError(t("mcp.sql.empty"));
-
-  // Las rutinas almacenadas llevan `;` dentro del cuerpo BEGIN...END.
-  const routineHead = ROUTINE_HEAD.test(maskLiterals(cleaned));
-  if (routineHead) {
-    if (!isRoutineDefinition(cleaned)) throw new UserError(t("mcp.sql.routineUnclosed"));
-    return "write";
-  }
-
-  // Los `;` de dentro de un literal no cuentan como sentencias.
-  const statements = splitStatements(cleaned);
-  if (statements.length > 1) throw new UserError(t("mcp.sql.oneStatement"));
-
-  const single = statements[0] || "";
-  const first = (single.match(/^[a-z]+/i)?.[0] || "").toLowerCase();
-  const masked = maskLiterals(single);
-
-  if (READ_FIRST.has(first)) {
-    if (first !== "show" && first !== "describe" && first !== "desc" && SNEAKY_WRITE.test(masked)) {
-      throw new UserError(
-        t("mcp.sql.sneakyWrite"),
-      );
-    }
-    return "read";
-  }
-
-  if (first === "with") {
-    return /\b(insert|update|delete|replace)\b/i.test(masked) ? "write" : "read";
-  }
-
-  if (WRITE_FIRST.has(first)) return "write";
-
-  throw new UserError(
-    t("mcp.sql.notAllowed", { verbo: first || "?" }),
-  );
-}
-
 const normalizar = (sql) => normalizeSql(sql);
-const hashOf = (sql) => crypto.createHash("sha256").update(normalizar(sql)).digest("hex");
-const isUpdateWithoutWhere = (sql) =>
-  /^(update|delete)\b/i.test(normalizar(sql)) && !/\bwhere\b/i.test(normalizar(sql));
 
-/** ------------------------------------------------------------------ */
-// Confirmation tokens (single use, per connection)
-/** ------------------------------------------------------------------ */
-
-const pendingTokens = new Map();
-
-function purgeTokens() {
-  const now = Date.now();
-  for (const [token, item] of pendingTokens) {
-    if (item.expiraEn <= now) pendingTokens.delete(token);
-  }
-}
-
-/** ------------------------------------------------------------------ */
-// Execution
-/** ------------------------------------------------------------------ */
-
-async function runRead(sql, connection, limit) {
-  const conn = await getPool(connection).getConnection();
-  const startedAt = process.hrtime.bigint();
-  try {
-    await conn.query("START TRANSACTION READ ONLY");
-    let result;
-    try {
-      const [rows, fields] = await conn.query(sql);
-      result = { rows, fields };
-    } finally {
-      await conn.query("ROLLBACK").catch(() => {});
-    }
-
-    const durationMs = Math.round(Number(process.hrtime.bigint() - startedAt) / 1e5) / 10;
-    const { rows, fields } = result;
-    if (!Array.isArray(rows)) return { type: "result", durationMs, ...sanitize(rows) };
-
-    const columns = (fields || []).map((field) => field.name);
-    const truncated = rows.length > limit;
-    const limitedRows = sanitize(rows.slice(0, limit));
-
-    return {
-      rows: limitedRows.length,
-      columns,
-      truncated,
-      durationMs,
-      ...(truncated
-        ? { warning: t("mcp.rowsLimited", { limit }) }
-        : {}),
-      data: limitedRows,
-    };
-  } finally {
-    conn.release();
-  }
-}
-
-async function estimateImpact(sql, connection) {
-  const type = (normalizar(sql).match(/^[a-z]+/i)?.[0] || "").toLowerCase();
-  if (type === "call") {
-    return { estimacion: t("mcp.estimate.notApplicable"), nota: t("mcp.estimate.call") };
-  }
-  if (!["update", "delete", "insert", "replace"].includes(type)) {
-    return { estimacion: t("mcp.estimate.notApplicable"), nota: t("mcp.estimate.ddl") };
-  }
-  try {
-    const [rows] = await getPool(connection).query("EXPLAIN " + normalizar(sql));
-    if (!Array.isArray(rows)) return { estimacion: t("mcp.estimate.unknown") };
-    const estimatedRows = rows.reduce((total, row) => total + Number(row.rows || 0), 0);
-    return {
-      estimacion: t("mcp.estimate.rows", { rows: estimatedRows }),
-      acceso: rows.map((row) => `${row.table || "?"} [${row.type || "?"}]${row.key ? " key=" + row.key : ""}`),
-    };
-  } catch (error) {
-    return { estimacion: t("mcp.estimate.unknown"), nota: formatError(error) };
-  }
-}
-
-async function runWrite(sql, connection) {
-  const conn = await getPool(connection).getConnection();
-  try {
-    const [result] = await conn.query(sql);
-    if (Array.isArray(result)) {
-      return { type: t("mcp.type.rows"), rows: sanitize(result.slice(0, CONFIG.maxRows)) };
-    }
-    return {
-      affected: result?.affectedRows ?? null,
-      changed: result?.changedRows ?? null,
-      insertId: result?.insertId ?? null,
-      warnings: result?.warningStatus ?? 0,
-      info: result?.info || null,
-    };
-  } finally {
-    conn.release();
-  }
-}
-
-/** ------------------------------------------------------------------ */
-// Introspection helpers (databases, views, routines, indexes, DDL)
-/** ------------------------------------------------------------------ */
-
-const SYSTEM_SCHEMAS = new Set(["mysql", "information_schema", "performance_schema", "sys"]);
-
-/** Escapa un término para usarlo dentro de un LIKE con parámetros. */
-const likeTerm = (term) => `%${String(term).replace(/[\\%_]/g, (c) => "\\" + c)}%`;
-
-/**
- * Lee las claves candidatas de una fila de `SHOW CREATE ...` y devuelve el DDL.
- * MySQL nombra la columna distinto en cada objeto ("Create Table", "Create View",
- * "SQL Original Statement"...), así que se busca en vez de fijarla.
- */
-function pickDdl(row) {
-  if (!row) return null;
-  const key = Object.keys(row).find((name) => /^(create|sql original)/i.test(name));
-  return key ? row[key] : null;
-}
-
-/** Convierte el resultado de un EXPLAIN en avisos legibles. */
-function explainHints(rows) {
-  if (!Array.isArray(rows)) return [];
-  const hints = [];
-  for (const row of rows) {
-    const table = row.table ?? "?";
-    const access = String(row.type ?? "").toLowerCase();
-    const extra = String(row.Extra ?? "");
-    const estimated = Number(row.rows ?? 0);
-
-    if (access === "all") hints.push(t("mcp.explain.fullScan", { table }));
-    else if (access === "index") hints.push(t("mcp.explain.indexScan", { table }));
-    if (!row.key && ["all", "index", "range", "ref_or_null"].includes(access)) {
-      hints.push(t("mcp.explain.noKey", { table }));
-    }
-    if (/using filesort/i.test(extra)) hints.push(t("mcp.explain.filesort", { table }));
-    if (/using temporary/i.test(extra)) hints.push(t("mcp.explain.temporary", { table }));
-    if (estimated > 10000) hints.push(t("mcp.explain.manyRows", { table, rows: estimated }));
-    if (/using join buffer/i.test(extra)) hints.push(t("mcp.explain.joinBuffer", { table }));
-  }
-  return hints;
-}
-
-/** Esquema destino: el pedido o el de la conexión. */
-function targetSchema(name, schema) {
-  const target = schema || connections.get(name)?.database;
-  if (!target) throw new UserError(t("mcp.noSchema"));
-  return target;
-}
-
-/** SHOW CREATE de un objeto del esquema, con el tipo validado por lista blanca. */
-async function readCreate(name, type, schema, objectName) {
-  const keyword = SHOW_CREATE[type];
-  if (!keyword) throw new UserError(t("mcp.showCreate.badType", { types: Object.keys(SHOW_CREATE).join(", ") }));
-
-  const [rows] = await getPool(name).query(
-    `SHOW CREATE ${keyword} ${quoteIdentifier(schema)}.${quoteIdentifier(objectName)}`,
-  );
-  const ddl = pickDdl(rows?.[0]);
-  if (!ddl) throw new UserError(t("mcp.showCreate.missing", { type, name: objectName, schema }));
-  return ddl;
-}
-
-/** Códigos en los que el "hint" de conexión aporta algo. */
-const NETWORK_CODES = new Set([
-  "ECONNREFUSED",
-  "ETIMEDOUT",
-  "ENOTFOUND",
-  "EHOSTUNREACH",
-  "ER_ACCESS_DENIED_ERROR",
-  "ER_BAD_DB_ERROR",
-  "ER_NOT_SUPPORTED_AUTH_MODE",
-]);
-
-/**
- * Valida una sentencia SIN ejecutarla: `SET @var` + `PREPARE` + `DEALLOCATE`.
- *
- * PREPARE resuelve sintaxis, tablas, columnas y permisos; no modifica datos.
- * Todo va en la misma conexión del pool porque PREPARE es de sesión.
- * Las rutinas (CREATE PROCEDURE/FUNCTION/TRIGGER/EVENT) no son "preparables"
- * y devuelven ER_UNSUPPORTED_PS: eso no es un error de la sentencia.
- */
-async function prepareOnly(sql, connection) {
-  const conn = await getPool(connection).getConnection();
-  let prepared = false;
-  try {
-    await conn.query("SET @mcp_validate_sql = ?", [sql]);
-    await conn.query("PREPARE mcp_validate_stmt FROM @mcp_validate_sql");
-    prepared = true;
-    return { ok: true };
-  } catch (error) {
-    return {
-      ok: false,
-      code: error?.code || null,
-      error: formatError(error),
-      hint: NETWORK_CODES.has(error?.code) ? errorHint(error) : null,
-    };
-  } finally {
-    if (prepared) await conn.query("DEALLOCATE PREPARE mcp_validate_stmt").catch(() => {});
-    await conn.query("SET @mcp_validate_sql = NULL").catch(() => {});
-    conn.release();
-  }
-}
-
-/**
- * EXPLAIN sin ejecutar y sin `READ ONLY`: MySQL rechaza `EXPLAIN UPDATE/DELETE`
- * dentro de una transacción de solo lectura (ER_CANT_EXECUTE_IN_READ_ONLY_TRANSACTION).
- * EXPLAIN no modifica datos, así que aquí no hace falta transacción.
- */
-async function explainOnly(sql, connection, limit = 200) {
-  const [rows, fields] = await getPool(connection).query("EXPLAIN " + sql);
-  return {
-    columns: (fields || []).map((field) => field.name),
-    data: Array.isArray(rows) ? sanitize(rows.slice(0, limit)) : [],
-  };
-}
+const { runRead, runWrite, estimateImpact, prepareOnly, explainOnly } = createExecutor({ getPool });
+const { targetSchema, readCreate } = createIntrospection({
+  getPool,
+  getConnection: (name) => connections.get(name),
+});
 
 /** ------------------------------------------------------------------ */
 // Server
 /** ------------------------------------------------------------------ */
 
 const server = new McpServer(
-  { name: "mysql", version: "2.5.0" },
+  { name: "mysql", version: paquete.version },
   {
     instructions: t("mcp.instructions"),
   },
@@ -749,6 +378,9 @@ server.registerTool(
         maxRows: CONFIG.maxRows,
         writeEnabled: CONFIG.writeEnabled,
         tokenTtlSeconds: CONFIG.confirmTtl,
+        queryTimeoutMs: CONFIG.queryTimeout,
+        writeTimeoutMs: CONFIG.writeTimeout,
+        sslVerify: CONFIG.sslVerify,
       },
     };
 
@@ -870,12 +502,16 @@ server.registerTool(
   },
   wrap(async ({ name, database }) => {
     const result = await activateConnection(name, database);
-    confirmed = true;
-    confirmedFor = result.active;
+    // Switching connections does NOT open the data session: the agent must
+    // ask the user and call confirm_connection. Otherwise the gate is trivial
+    // for an autonomous agent to bypass.
+    confirmed = false;
+    confirmedFor = "";
     return text({
       ...result,
+      confirmedInSession: false,
       message: result.connected
-        ? t("mcp.activeVerified", { name: result.active })
+        ? t("mcp.activeNeedsConfirm", { name: result.active, target: result.target })
         : t("mcp.activeNoConn", { name: result.active }),
     });
   }),
@@ -1117,23 +753,31 @@ server.registerTool(
     inputSchema: {
       term: z.string().min(1).describe(t("mcp.param.term")),
       schema: z.string().optional().describe(t("mcp.param.schema")),
+      include_system: z.boolean().optional().describe(t("mcp.param.includeSystem")),
       limit: z.number().int().positive().max(500).optional().describe(t("mcp.param.limit")),
       connection: z.string().optional().describe(t("mcp.param.connection")),
     },
   },
-  wrap(async ({ term, schema, limit, connection }) => {
+  wrap(async ({ term, schema, include_system, limit, connection }) => {
     requireConfirmation(connection);
     const name = resolveConnectionName(connection);
-    const pattern = likeTerm(term);
+    // LOWER() makes the search case-insensitive regardless of the
+    // information_schema collation (system tables are upper-case).
+    const pattern = likeTerm(term).toLowerCase();
     const max = limit || 50;
-    const filter = schema ? " AND table_schema = ?" : "";
+    const tableFilter = schema ? " AND table_schema = ?" : "";
+    const routineFilter = schema ? " AND routine_schema = ?" : "";
+    const triggerFilter = schema ? " AND trigger_schema = ?" : "";
+    const systemTables = schema || include_system ? "" : ` AND table_schema NOT IN (${SYSTEM_SCHEMA_LIST})`;
+    const systemRoutines = schema || include_system ? "" : ` AND routine_schema NOT IN (${SYSTEM_SCHEMA_LIST})`;
+    const systemTriggers = schema || include_system ? "" : ` AND trigger_schema NOT IN (${SYSTEM_SCHEMA_LIST})`;
     const args = schema ? [pattern, schema] : [pattern];
     const pool = getPool(name);
 
     const [tables] = await pool.query(
       `SELECT table_schema AS dbSchema, table_name AS name, table_type AS kind
          FROM information_schema.tables
-        WHERE table_name LIKE ?${filter}
+        WHERE LOWER(table_name) LIKE ?${tableFilter}${systemTables}
         ORDER BY table_schema, table_name
         LIMIT ${max}`,
       args,
@@ -1142,28 +786,26 @@ server.registerTool(
     const [columns] = await pool.query(
       `SELECT table_schema AS dbSchema, table_name AS dbTable, column_name AS name, column_type AS dbType
          FROM information_schema.columns
-        WHERE column_name LIKE ?${filter}
+        WHERE LOWER(column_name) LIKE ?${tableFilter}${systemTables}
         ORDER BY table_schema, table_name, ordinal_position
         LIMIT ${max}`,
       args,
     );
 
-    const routineFilter = schema ? " AND routine_schema = ?" : "";
     const [routines] = await pool.query(
       `SELECT routine_schema AS dbSchema, routine_name AS name, routine_type AS kind
          FROM information_schema.routines
-        WHERE routine_name LIKE ?${routineFilter}
+        WHERE LOWER(routine_name) LIKE ?${routineFilter}${systemRoutines}
         ORDER BY routine_schema, routine_name
         LIMIT ${max}`,
       args,
     );
 
-    const triggerFilter = schema ? " AND trigger_schema = ?" : "";
     const [triggers] = await pool.query(
       `SELECT trigger_schema AS dbSchema, trigger_name AS name, event_object_table AS dbTable,
               action_timing AS timing, event_manipulation AS eventName
          FROM information_schema.triggers
-        WHERE trigger_name LIKE ?${triggerFilter}
+        WHERE LOWER(trigger_name) LIKE ?${triggerFilter}${systemTriggers}
         ORDER BY trigger_schema, trigger_name
         LIMIT ${max}`,
       args,
@@ -1173,6 +815,7 @@ server.registerTool(
       connection: name,
       term,
       schema: schema || t("mcp.allSchemas"),
+      includeSystem: Boolean(include_system),
       total: tables.length + columns.length + routines.length + triggers.length,
       tables: sanitize(tables),
       columns: sanitize(columns),
@@ -1336,16 +979,35 @@ server.registerTool(
       events: events.slice(0, MAX_OBJECTS),
     };
 
-    const parts = [`-- ${target}`, `CREATE DATABASE IF NOT EXISTS ${quoteIdentifier(target)};`, `USE ${quoteIdentifier(target)};`, ""];
+    const baseTables = sliced.tables.filter((item) => item.kind !== "VIEW");
+    const views = sliced.tables.filter((item) => item.kind === "VIEW");
 
-    for (const item of sliced.tables) {
-      const ddl = await readCreate(name, item.kind === "VIEW" ? "view" : "table", target, item.name);
-      parts.push(`DROP ${item.kind === "VIEW" ? "VIEW" : "TABLE"} IF EXISTS ${quoteIdentifier(item.name)};`, `${ddl};`, "");
+    const parts = [
+      `-- ${target}`,
+      "SET FOREIGN_KEY_CHECKS = 0;",
+      `CREATE DATABASE IF NOT EXISTS ${quoteIdentifier(target)};`,
+      `USE ${quoteIdentifier(target)};`,
+      "",
+    ];
+
+    // Views first (they depend on tables), then the tables they read.
+    for (const item of views) parts.push(`DROP VIEW IF EXISTS ${quoteIdentifier(item.name)};`);
+    for (const item of baseTables) parts.push(`DROP TABLE IF EXISTS ${quoteIdentifier(item.name)};`);
+    parts.push("");
+
+    // Dependency order: tables -> routines -> views -> triggers -> events.
+    // A view may call a stored function, so routines must exist first.
+    for (const item of baseTables) {
+      const ddl = await readCreate(name, "table", target, item.name);
+      parts.push(`${ddl};`, "");
     }
-
     for (const item of sliced.routines) {
       const ddl = await readCreate(name, item.kind === "FUNCTION" ? "function" : "procedure", target, item.name);
       parts.push("DELIMITER ;;", `${ddl};;`, "DELIMITER ;", "");
+    }
+    for (const item of views) {
+      const ddl = await readCreate(name, "view", target, item.name);
+      parts.push(`${ddl};`, "");
     }
     for (const item of sliced.triggers) {
       const ddl = await readCreate(name, "trigger", target, item.name);
@@ -1355,19 +1017,21 @@ server.registerTool(
       const ddl = await readCreate(name, "event", target, item.name);
       parts.push("DELIMITER ;;", `${ddl};;`, "DELIMITER ;", "");
     }
+    parts.push("SET FOREIGN_KEY_CHECKS = 1;");
 
     return text({
       connection: name,
       schema: target,
       objects: {
-        tables: sliced.tables.filter((item) => item.kind !== "VIEW").length,
-        views: sliced.tables.filter((item) => item.kind === "VIEW").length,
+        tables: baseTables.length,
+        views: views.length,
         routines: sliced.routines.length,
         triggers: sliced.triggers.length,
         events: sliced.events.length,
       },
       truncated,
       ...(truncated ? { warning: t("mcp.exportSchema.truncated", { max: MAX_OBJECTS }) } : {}),
+      runnableWith: "propose_script + confirm_script",
       ddl: parts.join("\n"),
     });
   }),
@@ -1405,11 +1069,15 @@ server.registerTool(
           : "EXPLAIN ";
 
     const result = await runRead(prefix + statement, name, 500);
+    // Hints come from the traditional plan columns. FORMAT=JSON/TREE and
+    // ANALYZE return one text row, so there is nothing to interpret there.
+    const traditional = !analyze && (!format || format === "traditional");
     return text({
       connection: name,
       statement,
       mode: analyze ? "analyze" : `explain${format && format !== "traditional" ? ":" + format : ""}`,
-      hints: explainHints(result.data),
+      hints: traditional ? explainHints(result.data) : [],
+      ...(traditional ? {} : { hintsNote: t("mcp.explain.noHints") }),
       ...result,
     });
   }),
@@ -1431,7 +1099,7 @@ server.registerTool(
 
     requireConfirmation(connection);
     const name = resolveConnectionName(connection);
-    const statements = splitStatements(script);
+    const statements = splitScript(script);
     if (!statements.length) throw new UserError(t("mcp.script.empty"));
     if (statements.length > CONFIG.maxScriptStatements) {
       throw new UserError(t("mcp.script.tooMany", { max: CONFIG.maxScriptStatements, total: statements.length }));
@@ -1444,28 +1112,33 @@ server.registerTool(
           t("mcp.script.notWrite", { index: index + 1, statement: normalizar(statement).slice(0, 120) }),
         );
       }
+      const normalized = normalizar(statement);
       return {
         index: index + 1,
-        statement: normalizar(statement),
+        statement: normalized,
         fullTable: isUpdateWithoutWhere(statement),
-        destructive: /^(drop|truncate)\b/i.test(normalizar(statement)),
-        call: /^call\b/i.test(normalizar(statement)),
+        destructive: /^(drop|truncate)\b/i.test(normalized),
+        call: /^call\b/i.test(normalized),
+        transactional: /^(insert|update|delete|replace)\b/i.test(normalized),
+        session: /^(set|use)\b/i.test(normalized),
       };
     });
 
-    purgeTokens();
-    const token = crypto.randomUUID();
-    pendingTokens.set(token, {
+    // All-DML scripts run inside one transaction and roll back on the first
+    // error. DDL/SET/USE scripts cannot be transactional (implicit commits).
+    const transactional = plan.length > 1 && plan.every((item) => item.transactional && !item.session);
+
+    const token = mintToken({
       hash: hashOf(script),
       statement: plan.map((item) => item.statement).join(";\n"),
       connection: name,
       reason: reason || null,
       statements: plan.length,
       fullTable: plan.some((item) => item.fullTable),
-      expiraEn: Date.now() + CONFIG.confirmTtl * 1000,
+      transactional,
     });
 
-    const warnings = [t("mcp.script.noRollback")];
+    const warnings = [transactional ? t("mcp.script.transactional") : t("mcp.script.noRollback")];
     if (plan.some((item) => item.fullTable)) warnings.push(t("mcp.warn.fullTable"));
     if (plan.some((item) => item.destructive)) warnings.push(t("mcp.warn.destructive"));
     if (plan.some((item) => item.call)) warnings.push(t("mcp.warn.call"));
@@ -1475,6 +1148,7 @@ server.registerTool(
       connection: name,
       target: describeConnection(connections.get(name)),
       statements: plan.length,
+      transactional,
       plan,
       reason: reason || null,
       warnings,
@@ -1514,19 +1188,48 @@ server.registerTool(
     }
 
     pendingTokens.delete(token);
-    const statements = splitStatements(script);
+    const statements = splitScript(script);
+    // A script that changes session state (SET/USE) or creates temporary
+    // tables must not leave that state behind in a pooled connection.
+    const discardConnection = statements.some((statement) =>
+      /^(set|use)\b|^create\s+temporary\b/i.test(normalizar(statement)),
+    );
     const results = [];
     let failedAt = null;
+    let rolledBack = false;
 
-    for (const [index, statement] of statements.entries()) {
+    // One connection for the whole script: session state (SET, USE, temporary
+    // tables) is only meaningful if every statement sees the same session.
+    const conn = await getPool(pendingToken.connection).getConnection();
+    try {
+      if (pendingToken.transactional) await conn.query("START TRANSACTION");
+
+      for (const [index, statement] of statements.entries()) {
+        try {
+          const result = await runWrite(statement, pendingToken.connection, conn);
+          results.push({ index: index + 1, statement: normalizar(statement), ok: true, result });
+        } catch (error) {
+          const message = formatError(error);
+          results.push({ index: index + 1, statement: normalizar(statement), ok: false, error: message });
+          failedAt = index + 1;
+          break;
+        }
+      }
+
+      if (pendingToken.transactional) {
+        if (failedAt) {
+          await conn.query("ROLLBACK").catch(() => {});
+          rolledBack = true;
+        } else {
+          await conn.query("COMMIT");
+        }
+      }
+    } finally {
       try {
-        const result = await runWrite(statement, pendingToken.connection);
-        results.push({ index: index + 1, statement: normalizar(statement), ok: true, result });
-      } catch (error) {
-        const message = formatError(error);
-        results.push({ index: index + 1, statement: normalizar(statement), ok: false, error: message });
-        failedAt = index + 1;
-        break;
+        if (discardConnection) conn.destroy();
+        else conn.release();
+      } catch {
+        // The connection may have been destroyed by a watchdog.
       }
     }
 
@@ -1535,6 +1238,8 @@ server.registerTool(
       connection: pendingToken.connection,
       target: describeConnection(connections.get(pendingToken.connection) || {}),
       statements: statements.length,
+      transactional: Boolean(pendingToken.transactional),
+      rolledBack,
       executed: results.filter((item) => item.ok).length,
       failedAt,
       results,
@@ -1637,30 +1342,29 @@ server.registerTool(
     },
   },
   wrap(async ({ sql, reason, connection }) => {
-    if (classify(sql) !== "write") {
-      throw new UserError(t("mcp.writeIsRead"));
-    }
     if (!CONFIG.writeEnabled) {
       throw new UserError(t("mcp.writeDisabled"));
+    }
+    if (classify(sql) !== "write") {
+      throw new UserError(t("mcp.writeIsRead"));
     }
 
     requireConfirmation(connection);
     const name = resolveConnectionName(connection);
     const statement = normalizar(sql);
     const impact = await estimateImpact(statement, name);
+    const fullTable = isUpdateWithoutWhere(statement);
 
-    purgeTokens();
-    const token = crypto.randomUUID();
-    pendingTokens.set(token, {
+    const token = mintToken({
       hash: hashOf(statement),
       statement,
       connection: name,
       reason: reason || null,
-      expiraEn: Date.now() + CONFIG.confirmTtl * 1000,
+      fullTable,
     });
 
     const warnings = [];
-    if (isUpdateWithoutWhere(statement)) {
+    if (fullTable) {
       warnings.push(
         t("mcp.warn.fullTable"),
       );
@@ -1725,14 +1429,16 @@ server.registerTool(
         t("mcp.connectionMismatch", { propuesta: pendingToken.connection, pedida: connection }),
       );
     }
-    if (isUpdateWithoutWhere(sql) && allow_full_table !== true) {
+    const fullTable = pendingToken.fullTable ?? isUpdateWithoutWhere(sql);
+    if (fullTable && allow_full_table !== true) {
       throw new UserError(
         t("mcp.fullTable"),
       );
     }
 
     pendingTokens.delete(token);
-    const result = await runWrite(sql, pendingToken.connection);
+    const discard = /^(set|use)\b/i.test(normalizar(sql));
+    const result = await runWrite(sql, pendingToken.connection, undefined, { discard });
     return text({
       status: t("mcp.state.executed"),
       connection: pendingToken.connection,
