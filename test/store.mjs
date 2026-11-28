@@ -7,7 +7,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const RAIZ = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -111,7 +111,7 @@ const worker = path.join(path.dirname(STORE), "store-worker.mjs");
 fs.mkdirSync(path.dirname(STORE), { recursive: true });
 fs.writeFileSync(
   worker,
-  `import { upsertConnection } from ${JSON.stringify(path.join(RAIZ, "src/store.js"))};
+  `import { upsertConnection } from ${JSON.stringify(pathToFileURL(path.join(RAIZ, "src/store.js")).href)};
 const prefix = process.argv[2];
 for (let i = 0; i < 25; i++) {
   upsertConnection(
