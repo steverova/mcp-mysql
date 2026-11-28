@@ -6,6 +6,10 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
+
+const RAIZ = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 const STORE = path.join(os.tmpdir(), "mcp-mysql-test", "store.json");
 process.env.MCP_MYSQL_STORE = STORE;
@@ -100,6 +104,45 @@ check("accepts a normal name", validateName("prod-ventas 2") === null);
 
 deleteStore();
 check("deletes everything", !hasStoredConnections());
+
+// Atomic writes and the inter-process lock: two processes upserting at the
+// same time must not lose each other's connections.
+const worker = path.join(path.dirname(STORE), "store-worker.mjs");
+fs.mkdirSync(path.dirname(STORE), { recursive: true });
+fs.writeFileSync(
+  worker,
+  `import { upsertConnection } from ${JSON.stringify(path.join(RAIZ, "src/store.js"))};
+const prefix = process.argv[2];
+for (let i = 0; i < 25; i++) {
+  upsertConnection(
+    prefix + i,
+    { host: "127.0.0.1", port: 3306, user: "u", password: "p", ssl: false },
+    { activate: false },
+  );
+}
+`,
+);
+
+const runWorker = (prefix) =>
+  new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [worker, prefix], {
+      env: { ...process.env, MCP_MYSQL_STORE: STORE, MCP_MYSQL_LANG: "en" },
+      stdio: "ignore",
+    });
+    child.once("error", reject);
+    child.once("exit", (code) => (code === 0 ? resolve() : reject(new Error("worker exited " + code))));
+  });
+
+await Promise.all([runWorker("wa"), runWorker("wb")]);
+const concurrent = loadStore();
+const written = Object.keys(concurrent.connections).filter((name) => /^w[ab]\d+$/.test(name)).length;
+check("two concurrent writers do not lose updates", written === 50, String(written));
+
+const leftovers = fs.readdirSync(path.dirname(STORE)).filter((file) => file.includes(".tmp-") || file.endsWith(".lock"));
+check("no temporary or lock files are left behind", leftovers.length === 0, leftovers.join(", "));
+
+fs.rmSync(worker, { force: true });
+deleteStore();
 
 console.log("");
 if (failures) {

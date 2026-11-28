@@ -106,6 +106,87 @@ check("the connection was saved", store.connections.ventas?.user === "mcp", JSON
 check("became active", store.active === "ventas", store.active);
 check("saved TLS and database", store.connections.ventas.ssl === true && store.connections.ventas.database === "ventas");
 
+const waitFor = (promise) =>
+  Promise.race([
+    promise,
+    new Promise((_, reject) => setTimeout(() => reject(new Error("timeout waiting onDone")), 5000)),
+  ]);
+
+const openEditForm = async () => {
+  let resolveDone;
+  const done = new Promise((resolve) => {
+    resolveDone = resolve;
+  });
+  const edit = await openForm({
+    prefill: {
+      name: "ventas",
+      host: "db.interna",
+      port: 3307,
+      user: "mcp",
+      database: "ventas",
+      ssl: true,
+      hasPassword: true,
+    },
+    connections: ["ventas"],
+    onDone: (result) => resolveDone(result),
+  });
+  return { edit, done, base: `http://127.0.0.1:${edit.port}`, token: new URL(edit.url).searchParams.get("token") };
+};
+
+// Editing prefills everything except the password and keeps it if left blank.
+const firstEdit = await openEditForm();
+const editHtml = await (await fetch(firstEdit.edit.url)).text();
+check(
+  "editing prefills the saved connection",
+  editHtml.includes('value="db.interna"') && editHtml.includes('value="mcp"'),
+  editHtml.replace(/\s+/g, " ").slice(0, 80),
+);
+check("editing shows the keep-password hint", /keep the saved one/i.test(editHtml));
+
+const keepPassword = await fetch(`${firstEdit.base}/save`, {
+  method: "POST",
+  headers: { "content-type": "application/x-www-form-urlencoded" },
+  body: new URLSearchParams({
+    token: firstEdit.token,
+    name: "ventas",
+    host: "db.interna",
+    port: "3307",
+    user: "mcp",
+    password: "",
+    database: "ventas",
+    ssl: "1",
+  }).toString(),
+});
+check("saving with a blank password succeeds", keepPassword.status === 200, String(keepPassword.status));
+const keepResult = await waitFor(firstEdit.done);
+check("the edit form reports success", keepResult.ok === true);
+check(
+  "a blank password keeps the stored one",
+  loadStore().connections.ventas.password === "secreto",
+  loadStore().connections.ventas.password,
+);
+
+// The explicit checkbox is the only way to clear it.
+const secondEdit = await openEditForm();
+const clearPassword = await fetch(`${secondEdit.base}/save`, {
+  method: "POST",
+  headers: { "content-type": "application/x-www-form-urlencoded" },
+  body: new URLSearchParams({
+    token: secondEdit.token,
+    name: "ventas",
+    host: "db.interna",
+    port: "3307",
+    user: "mcp",
+    password: "",
+    clear_password: "1",
+    database: "ventas",
+    ssl: "1",
+  }).toString(),
+});
+check("clearing the password succeeds", clearPassword.status === 200, String(clearPassword.status));
+await waitFor(secondEdit.done);
+check("clear_password really clears it", loadStore().connections.ventas.password === "", JSON.stringify(loadStore().connections.ventas.password));
+
 fs.rmSync(STORE, { force: true });
 fs.rmSync(URLFILE, { force: true });
 

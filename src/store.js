@@ -18,6 +18,62 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { t } from "./i18n.js";
 
+const LOCK_TIMEOUT_MS = 2000;
+const LOCK_STALE_MS = 10000;
+
+/** Synchronous sleep without spawning a process (Node allows Atomics.wait). */
+function sleepSync(milliseconds) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, milliseconds);
+}
+
+/**
+ * Best-effort inter-process lock around read-modify-write operations.
+ * The MCP server and the CLI share this file, so a lost update is a real
+ * possibility without it. A stale lock older than 10 s is removed.
+ */
+function withStoreLock(task) {
+  const file = storePath();
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  const lock = `${file}.lock`;
+  const start = Date.now();
+  let release = () => {};
+
+  for (;;) {
+    try {
+      const fd = fs.openSync(lock, "wx", 0o600);
+      fs.writeSync(fd, String(process.pid));
+      fs.closeSync(fd);
+      release = () => {
+        try {
+          fs.unlinkSync(lock);
+        } catch {
+          // Someone else cleaned it up.
+        }
+      };
+      break;
+    } catch (error) {
+      if (error.code !== "EEXIST") throw error;
+      try {
+        const stat = fs.statSync(lock);
+        if (Date.now() - stat.mtimeMs > LOCK_STALE_MS) {
+          fs.unlinkSync(lock);
+          continue;
+        }
+      } catch {
+        // The lock disappeared between open and stat: retry.
+      }
+      if (Date.now() - start > LOCK_TIMEOUT_MS) break; // proceed unlocked
+      sleepSync(10);
+    }
+  }
+
+  try {
+    return task();
+  } finally {
+    release();
+  }
+}
+
 const FORMATO = 3;
 
 export function storePath() {
@@ -88,46 +144,75 @@ export function loadStore() {
   }
 }
 
+/**
+ * Atomic write: a crash mid-write must not leave a truncated connections file.
+ * The temporary file is written with 0600 and renamed over the target.
+ */
 export function saveStore(store) {
   const normalized = normalizar(store);
   const file = storePath();
+  const temporary = `${file}.tmp-${process.pid}-${Date.now().toString(36)}`;
 
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-  fs.writeFileSync(file, JSON.stringify(normalized, null, 2), { encoding: "utf8", mode: 0o600 });
-  restrictPermissions(file);
+  try {
+    fs.writeFileSync(temporary, JSON.stringify(normalized, null, 2), {
+      encoding: "utf8",
+      mode: 0o600,
+    });
+    restrictPermissions(temporary);
+    try {
+      fs.renameSync(temporary, file);
+    } catch {
+      // Windows can refuse to replace an existing file in edge cases.
+      fs.rmSync(file, { force: true });
+      fs.renameSync(temporary, file);
+    }
+    restrictPermissions(file);
+  } finally {
+    fs.rmSync(temporary, { force: true });
+  }
+
   return normalized;
 }
 
 export function upsertConnection(name, creds, { activate = true } = {}) {
-  const store = loadStore();
-  store.connections[name] = creds;
-  if (activate || !store.active || !store.connections[store.active]) store.active = name;
-  return saveStore(store);
+  return withStoreLock(() => {
+    const store = loadStore();
+    store.connections[name] = creds;
+    if (activate || !store.active || !store.connections[store.active]) store.active = name;
+    return saveStore(store);
+  });
 }
 
 export function removeConnection(name) {
-  const store = loadStore();
-  if (!store.connections[name]) return { deleted: false, store };
+  return withStoreLock(() => {
+    const store = loadStore();
+    if (!store.connections[name]) return { deleted: false, store };
 
-  delete store.connections[name];
-  if (store.active === name) store.active = Object.keys(store.connections)[0] || "";
-  return { deleted: true, store: saveStore(store) };
+    delete store.connections[name];
+    if (store.active === name) store.active = Object.keys(store.connections)[0] || "";
+    return { deleted: true, store: saveStore(store) };
+  });
 }
 
 export function setActiveConnection(name) {
-  const store = loadStore();
-  if (!store.connections[name]) throw new Error(t("store.notFound", { name }));
-  store.active = name;
-  return saveStore(store);
+  return withStoreLock(() => {
+    const store = loadStore();
+    if (!store.connections[name]) throw new Error(t("store.notFound", { name }));
+    store.active = name;
+    return saveStore(store);
+  });
 }
 
 export function deleteStore() {
-  try {
-    fs.unlinkSync(storePath());
-    return true;
-  } catch {
-    return false;
-  }
+  return withStoreLock(() => {
+    try {
+      fs.unlinkSync(storePath());
+      return true;
+    } catch {
+      return false;
+    }
+  });
 }
 
 export function validateName(name) {

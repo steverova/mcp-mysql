@@ -10,7 +10,7 @@ import http from "node:http";
 import fs from "node:fs";
 import crypto from "node:crypto";
 import { spawn } from "node:child_process";
-import { upsertConnection, validateName } from "./store.js";
+import { loadStore, upsertConnection, validateName } from "./store.js";
 import { LANGUAGE, t } from "./i18n.js";
 
 const escapeHtml = (value) =>
@@ -20,7 +20,7 @@ const escapeHtml = (value) =>
       ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[caracter],
   );
 
-function openBrowser(url) {
+async function openBrowser(url) {
   if (process.env.MCP_MYSQL_NO_BROWSER === "1") return false;
 
   let command;
@@ -39,14 +39,20 @@ function openBrowser(url) {
     args = [url];
   }
 
-  try {
-    const child = spawn(command, args, { detached: true, stdio: "ignore", windowsHide: true });
-    child.on("error", () => {});
-    child.unref();
-    return true;
-  } catch {
-    return false;
-  }
+  // "spawn" only fires when the process really started: no false "browser
+  // opened" when xdg-open is missing.
+  return new Promise((resolve) => {
+    try {
+      const child = spawn(command, args, { detached: true, stdio: "ignore", windowsHide: true });
+      child.once("error", () => resolve(false));
+      child.once("spawn", () => {
+        child.unref();
+        resolve(true);
+      });
+    } catch {
+      resolve(false);
+    }
+  });
 }
 
 function renderPage({ token, connections = [], prefill = {}, error, saved } = {}) {
@@ -90,7 +96,10 @@ function renderPage({ token, connections = [], prefill = {}, error, saved } = {}
       <label class="corto">${t("webform.port")}<input name="port" type="number" value="${escapeHtml(prefill.port || 3306)}" required min="1" max="65535"></label>
     </div>
     <label>${t("webform.user")}<input name="user" value="${escapeHtml(prefill.user || "")}" required></label>
-    <label>${t("webform.password")}<input name="password" type="password" value="" autocomplete="off"></label>
+    <label>${t("webform.password")}${prefill.hasPassword ? ` <span class="opcional">(${t("webform.passwordKeep")})</span>` : ""}
+      <input name="password" type="password" value="" autocomplete="off" placeholder="${prefill.hasPassword ? "••••••••" : ""}">
+    </label>
+    ${prefill.hasPassword ? `<label class="check"><input name="clear_password" type="checkbox" value="1"> ${t("webform.clearPassword")}</label>` : ""}
     <label>${t("webform.database")} <span class="opcional">(${t("webform.optional")})</span>
       <input name="database" value="${escapeHtml(prefill.database || "")}" placeholder="${t("webform.leaveEmpty")}">
     </label>
@@ -158,12 +167,26 @@ export function openForm({ prefill = {}, connections = [], onDone, timeoutMs = 6
     });
 
   const responder = (res, code, html) => {
-    res.writeHead(code, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
+    res.writeHead(code, {
+      "Content-Type": "text/html; charset=utf-8",
+      "Cache-Control": "no-store",
+      "Content-Security-Policy":
+        "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+      "X-Content-Type-Options": "nosniff",
+      "Referrer-Policy": "no-referrer",
+    });
     res.end(html);
   };
 
   serverInfo = http.createServer(async (req, res) => {
     const url = new URL(req.url || "/", "http://127.0.0.1");
+
+    // Reject DNS-rebinding attempts: the only accepted Host names are loopback.
+    const hostname = String(req.headers.host || "").replace(/:\d+$/, "").toLowerCase();
+    if (hostname !== "127.0.0.1" && hostname !== "localhost" && hostname !== "[::1]") {
+      responder(res, 403, `<h1>${t("webform.invalidHost")}</h1>`);
+      return;
+    }
 
     if (req.method === "GET" && url.pathname === "/") {
       if (url.searchParams.get("token") !== token) {
@@ -203,11 +226,20 @@ export function openForm({ prefill = {}, connections = [], onDone, timeoutMs = 6
           return;
         }
 
+        // Editing an existing connection: a blank password keeps the stored
+        // one. The explicit checkbox is the only way to clear it.
+        const previous = loadStore().connections[name] || null;
+        const typedPassword = data.get("password") || "";
+        const clearPassword = data.get("clear_password") === "1";
+        const password = clearPassword ? "" : typedPassword || previous?.password || "";
+
         const creds = {
+          ...(previous?.sslCa ? { sslCa: previous.sslCa } : {}),
+          ...(previous?.sslVerify === false ? { sslVerify: false } : {}),
           host: (data.get("host") || "127.0.0.1").trim(),
           port: port,
           user: user,
-          password: data.get("password") || "",
+          password,
           database: (data.get("database") || "").trim() || undefined,
           ssl: data.get("ssl") === "1",
         };
@@ -237,8 +269,11 @@ export function openForm({ prefill = {}, connections = [], onDone, timeoutMs = 6
   );
 
   return new Promise((resolve, reject) => {
-    serverInfo.once("error", reject);
-    serverInfo.listen(0, "127.0.0.1", () => {
+    serverInfo.once("error", (error) => {
+      clearTimeout(temporizador);
+      reject(error);
+    });
+    serverInfo.listen(0, "127.0.0.1", async () => {
       const { port } = serverInfo.address();
       const url = `http://127.0.0.1:${port}/?token=${token}`;
 
@@ -250,7 +285,7 @@ export function openForm({ prefill = {}, connections = [], onDone, timeoutMs = 6
         }
       }
 
-      const open = openBrowser(url);
+      const open = await openBrowser(url);
       resolve({ open: true, url, port: port, browserOpened: open, close: () => finish({ ok: false }) });
     });
   });

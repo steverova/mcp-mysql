@@ -23,9 +23,25 @@ console.log(`${t("form.file")}: ${storePath()}`);
 if (existingNames.length) console.log(`${t("form.saved")}: ${existingNames.join(", ")}`);
 console.log("");
 
+const requestedName = process.env.MCP_MYSQL_DEFAULT_NAME || store.active || "";
+const saved = store.connections[requestedName] || null;
 const form = await openForm({
   connections: existingNames,
-  prefill: { name: process.env.MCP_MYSQL_DEFAULT_NAME || store.active || "" },
+  // Editing an existing connection prefills everything except the password;
+  // leaving it blank keeps the stored one.
+  prefill: {
+    name: requestedName,
+    ...(saved
+      ? {
+          host: saved.host,
+          port: saved.port,
+          user: saved.user,
+          database: saved.database,
+          ssl: Boolean(saved.ssl),
+          hasPassword: Boolean(saved.password),
+        }
+      : {}),
+  },
   onDone: (result) => onSaved(result),
 });
 

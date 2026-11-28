@@ -7,33 +7,15 @@
  *   npm run doctor -- --all        test all of them
  */
 import mysql from "mysql2/promise";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { loadStore, storePath } from "./store.js";
 import { runCli, isEntryPoint } from "./cli-util.js";
+import { ENV_FILE } from "./env.js";
+import { bool } from "./config.js";
+import { sslOptions } from "./tls.js";
 import { t } from "./i18n.js";
 
 export async function runDoctor(args = process.argv.slice(2)) {
-const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-let envFile = null;
-for (const candidate of [
-  path.join(ROOT, ".env"),
-  path.join(process.cwd(), ".env"),
-  path.join(path.dirname(process.execPath), ".env"),
-]) {
-  try {
-    process.loadEnvFile(candidate);
-    envFile = candidate;
-    break;
-  } catch {
-    // Try the next candidate.
-  }
-}
-
-if (!envFile) console.log(t("doctor.noEnv"));
-
-const bool = (value, defaultValue) =>
-  value === undefined ? defaultValue : /^(1|true|yes|on)$/i.test(String(value));
+if (!ENV_FILE) console.log(t("doctor.noEnv"));
 
 const testAll = args.includes("--all");
 const nameIndex = args.indexOf("--name");
@@ -49,6 +31,8 @@ if (process.env.MYSQL_USER) {
     password: process.env.MYSQL_PASSWORD || "",
     database: process.env.MYSQL_DATABASE || undefined,
     ssl: bool(process.env.MYSQL_SSL, false),
+    sslCa: process.env.MYSQL_SSL_CA || undefined,
+    sslVerify: bool(process.env.MYSQL_SSL_VERIFY, true),
   });
 }
 
@@ -96,7 +80,7 @@ for (const name of names) {
       user: creds.user,
       password: creds.password,
       database: creds.database || undefined,
-      ssl: creds.ssl ? { rejectUnauthorized: false } : undefined,
+      ssl: creds.ssl ? sslOptions(creds) : undefined,
       connectTimeout: 10000,
       multipleStatements: false,
     });

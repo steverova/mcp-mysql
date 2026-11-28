@@ -21,6 +21,8 @@ import {
   validateName,
 } from "./store.js";
 import { runCli, isEntryPoint } from "./cli-util.js";
+import { parseYesNo } from "./prompt.js";
+import { sslOptions } from "./tls.js";
 import { t } from "./i18n.js";
 
 export async function runWizard(args = process.argv.slice(2)) {
@@ -179,8 +181,8 @@ async function askSecret(text) {
 async function askYesNo(text, defaultValue = true) {
   const yes = t("common.yes").charAt(0);
   const no = t("common.no").charAt(0);
-  const answer = (await ask(text, defaultValue ? yes : no)).toLowerCase();
-  return answer.startsWith(si) || answer.startsWith("y") || answer.startsWith("s");
+  const answer = await ask(text, defaultValue ? yes : no);
+  return parseYesNo(answer, defaultValue);
 }
 
 async function elegir(message, action) {
@@ -272,7 +274,8 @@ if (problem) {
   process.exit(1);
 }
 
-const existing = store.connections[name] || current || {};
+const saved = store.connections[name] || null;
+const existing = saved || current || {};
 const host = await ask(t("wizard.field.host"), existing.host || "127.0.0.1");
 const portText = await ask(t("wizard.field.port"), String(existing.port || 3306));
 const port = Number(portText);
@@ -289,15 +292,20 @@ if (!user) {
   process.exit(1);
 }
 
-const password = await askSecret(t("wizard.field.password"));
+const password = await askSecret(
+  saved?.password ? t("wizard.field.passwordKeep") : t("wizard.field.password"),
+);
 const database = await ask(t("wizard.field.database"), existing.database || "");
 const ssl = await askYesNo(t("wizard.field.ssl"), Boolean(existing.ssl));
 
 const creds = {
+  ...(saved?.sslCa ? { sslCa: saved.sslCa } : {}),
+  ...(saved?.sslVerify === false ? { sslVerify: false } : {}),
   host,
   port: port,
   user: user,
-  password: password,
+  // Blank means "keep the stored password" when editing an existing name.
+  password: password || saved?.password || "",
   database: database || undefined,
   ssl,
 };
@@ -311,7 +319,7 @@ if (await askYesNo(t("wizard.testNow"), true)) {
       user: user,
       password: password,
       database: database || undefined,
-      ssl: ssl ? { rejectUnauthorized: false } : undefined,
+      ssl: ssl ? sslOptions(saved || {}) : undefined,
       connectTimeout: 10000,
       multipleStatements: false,
     });
