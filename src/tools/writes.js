@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { audit, clipSql } from "../audit.js";
 import { CONFIG } from "../config.js";
 import { UserError, formatError } from "../errors.js";
 import { t } from "../i18n.js";
@@ -63,6 +64,15 @@ server.registerTool(
       statements: plan.length,
       fullTable: plan.some((item) => item.fullTable),
       transactional,
+    });
+
+    audit("script.proposed", {
+      connection: name,
+      statements: plan.length,
+      transactional,
+      fullTable: plan.some((item) => item.fullTable),
+      reason: reason || null,
+      sql: clipSql(plan.map((item) => item.statement).join(";\n")),
     });
 
     const warnings = [transactional ? t("mcp.script.transactional") : t("mcp.script.noRollback")];
@@ -160,6 +170,19 @@ server.registerTool(
       }
     }
 
+    const executed = results.filter((item) => item.ok).length;
+    const failed = results.find((item) => !item.ok);
+    audit(failedAt ? "script.failed" : "script.executed", {
+      connection: pendingToken.connection,
+      statements: statements.length,
+      executed,
+      failedAt,
+      rolledBack,
+      transactional: Boolean(pendingToken.transactional),
+      error: failed?.error || null,
+      sql: clipSql(statements.map(normalizar).join(";\n")),
+    });
+
     return text({
       status: failedAt ? t("mcp.script.failedStatus") : t("mcp.state.executed"),
       connection: pendingToken.connection,
@@ -167,7 +190,7 @@ server.registerTool(
       statements: statements.length,
       transactional: Boolean(pendingToken.transactional),
       rolledBack,
-      executed: results.filter((item) => item.ok).length,
+      executed,
       failedAt,
       results,
       token_consumido: true,
@@ -205,6 +228,14 @@ server.registerTool(
       hash: hashOf(statement),
       statement,
       connection: name,
+      reason: reason || null,
+      fullTable,
+    });
+
+    audit("write.proposed", {
+      connection: name,
+      target: ctx.describeConnection(ctx.getConnections().get(name)),
+      sql: clipSql(statement),
       reason: reason || null,
       fullTable,
     });
@@ -284,7 +315,27 @@ server.registerTool(
 
     pendingTokens.delete(token);
     const discard = /^(set|use)\b/i.test(normalizar(sql));
-    const result = await ctx.runWrite(sql, pendingToken.connection, undefined, { discard });
+    let result;
+    try {
+      result = await ctx.runWrite(sql, pendingToken.connection, undefined, { discard });
+    } catch (error) {
+      audit("write.failed", {
+        connection: pendingToken.connection,
+        sql: clipSql(normalizar(sql)),
+        error: formatError(error),
+      });
+      throw error;
+    }
+
+    audit("write.executed", {
+      connection: pendingToken.connection,
+      sql: clipSql(normalizar(sql)),
+      affected: result?.affected ?? null,
+      changed: result?.changed ?? null,
+      insertId: result?.insertId ?? null,
+      reason: pendingToken.reason,
+    });
+
     return text({
       status: t("mcp.state.executed"),
       connection: pendingToken.connection,

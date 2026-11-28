@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { audit, auditPath } from "../audit.js";
 import { CONFIG } from "../config.js";
 import { UserError, errorHint, formatError } from "../errors.js";
 import { t } from "../i18n.js";
@@ -29,6 +30,7 @@ server.registerTool(
       active: ctx.getActiveName() || null,
       currentDatabase: ctx.getActiveName() && ctx.getConnections().has(ctx.getActiveName()) ? ctx.getConnections().get(ctx.getActiveName()).database || null : null,
       confirmedInSession: ctx.isConfirmed(),
+      confirmedAt: ctx.getConfirmedAt() ? new Date(ctx.getConfirmedAt()).toISOString() : null,
       requiresConfirmation: ctx.getConnections().size > 0 && !ctx.isConfirmed(),
       available: [...ctx.getConnections().keys()],
       storeInfo: {
@@ -36,6 +38,8 @@ server.registerTool(
         exists: hasStoredConnections(),
         formOpen: ctx.getFormState().open,
         formUrl: ctx.getFormState().url,
+        auditFile: auditPath(),
+        auditEnabled: Boolean(auditPath()),
       },
       limits: {
         maxRows: CONFIG.maxRows,
@@ -43,6 +47,7 @@ server.registerTool(
         tokenTtlSeconds: CONFIG.confirmTtl,
         queryTimeoutMs: CONFIG.queryTimeout,
         writeTimeoutMs: CONFIG.writeTimeout,
+        sessionTtlSeconds: CONFIG.sessionTtl,
         sslVerify: CONFIG.sslVerify,
       },
     };
@@ -102,6 +107,7 @@ server.registerTool(
       target: ctx.describeConnection(creds),
       database: creds.database || null,
       ssl: Boolean(creds.ssl),
+      socket: creds.socketPath || null,
       active: name === ctx.getActiveName(),
       origin: name === "env" ? t("mcp.origin.env") : t("mcp.origin.store"),
     }));
@@ -128,9 +134,10 @@ server.registerTool(
       user: z.string().optional().describe(t("mcp.param.userSave")),
       database: z.string().optional().describe(t("mcp.param.databaseSave")),
       ssl: z.boolean().optional().describe(t("mcp.param.sslSave")),
+      socket_path: z.string().optional().describe(t("mcp.param.socket")),
     },
   },
-  wrap(async ({ name, host, port, user, database, ssl }) => {
+  wrap(async ({ name, host, port, user, database, ssl, socket_path }) => {
     if (name) {
       const problem = validateName(name);
       if (problem) throw new UserError(problem);
@@ -142,6 +149,7 @@ server.registerTool(
     if (user !== undefined) prefill.user = user;
     if (database !== undefined) prefill.database = database;
     if (ssl !== undefined) prefill.ssl = ssl;
+    if (socket_path !== undefined) prefill.socketPath = socket_path;
 
     const result = await ctx.openConnectionForm({ prefill, name });
     return text({
@@ -169,6 +177,11 @@ server.registerTool(
     // ask the user and call confirm_connection. Otherwise the gate is trivial
     // for an autonomous agent to bypass.
     ctx.setConfirmation(null);
+    audit("connection.use", {
+      name,
+      database: database ?? null,
+      connected: result.connected,
+    });
     return text({
       ...result,
       confirmedInSession: false,
@@ -199,6 +212,10 @@ server.registerTool(
 
     const result = await ctx.activateConnection(connection, database);
     ctx.setConfirmation(result.active);
+    audit("connection.confirm", {
+      name: result.active,
+      database: result.currentDatabase,
+    });
 
     return text({
       confirmed: true,
@@ -238,6 +255,10 @@ server.registerTool(
       ctx.setActiveName(ctx.getConnections().has("env") ? "env" : [...ctx.getConnections().keys()][0] || "");
     }
     ctx.setConfirmation(null);
+    audit("connection.remove", {
+      name,
+      remaining: [...ctx.getConnections().keys()],
+    });
 
     return text({
       deleted: name,
@@ -260,6 +281,7 @@ server.registerTool(
     const borrado = deleteStore();
     ctx.reloadConnections();
     ctx.setConfirmation(null);
+    audit("credentials.reset", { fileDeleted: borrado });
 
     return text({
       fileDeleted: borrado,

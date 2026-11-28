@@ -38,6 +38,7 @@ const transporte = new StdioClientTransport({
     MCP_MYSQL_NO_BROWSER: "1",
     MCP_MYSQL_LANG: "en",
     MCP_MYSQL_STORE: STORE,
+    MCP_MYSQL_AUDIT_LOG: "off",
   },
 });
 

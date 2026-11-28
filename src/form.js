@@ -38,6 +38,7 @@ const form = await openForm({
           user: saved.user,
           database: saved.database,
           ssl: Boolean(saved.ssl),
+          socketPath: saved.socketPath,
           hasPassword: Boolean(saved.password),
         }
       : {}),

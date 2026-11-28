@@ -10,7 +10,9 @@ import http from "node:http";
 import fs from "node:fs";
 import crypto from "node:crypto";
 import { spawn } from "node:child_process";
+import mysql from "mysql2/promise";
 import { loadStore, upsertConnection, validateName } from "./store.js";
+import { sslOptions } from "./tls.js";
 import { LANGUAGE, t } from "./i18n.js";
 
 const escapeHtml = (value) =>
@@ -55,6 +57,65 @@ async function openBrowser(url) {
   });
 }
 
+const jsString = (value) => JSON.stringify(String(value)).replace(/</g, "\\u003c");
+
+/**
+ * Validates the form fields and builds the credentials. Shared by /save and
+ * /test. The password is never returned to the page; a blank one keeps the
+ * stored password of an existing connection.
+ */
+function parseConnection(data) {
+  const name = (data.get("name") || "").trim();
+  const socketPath = (data.get("socket_path") || "").trim();
+  const host = (data.get("host") || "").trim() || "127.0.0.1";
+  const rawPort = (data.get("port") || "").trim();
+  const port = rawPort ? Number(rawPort) : 3306;
+  const user = (data.get("user") || "").trim();
+  const database = (data.get("database") || "").trim() || undefined;
+  const ssl = data.get("ssl") === "1";
+  const clearPassword = data.get("clear_password") === "1";
+
+  const values = {
+    name,
+    host,
+    port: rawPort || String(port),
+    user,
+    database,
+    ssl,
+    socketPath,
+    hasPassword: false,
+  };
+
+  const nameProblem = validateName(name);
+  if (nameProblem) return { error: nameProblem, values };
+  // The port is ignored when a Unix socket is used, but a typed value must
+  // still be valid.
+  if ((!socketPath || rawPort) && (!Number.isInteger(port) || port < 1 || port > 65535)) {
+    return { error: t("webform.badPort"), values };
+  }
+  if (!user) return { error: t("webform.userRequired"), values };
+
+  const previous = loadStore().connections[name] || null;
+  values.hasPassword = Boolean(previous?.password) && !clearPassword;
+
+  const typedPassword = data.get("password") || "";
+  const password = clearPassword ? "" : typedPassword || previous?.password || "";
+
+  const creds = {
+    ...(previous?.sslCa ? { sslCa: previous.sslCa } : {}),
+    ...(previous?.sslVerify === false ? { sslVerify: false } : {}),
+    host,
+    port,
+    user,
+    password,
+    database,
+    ssl,
+    ...(socketPath ? { socketPath } : {}),
+  };
+
+  return { name, creds, values };
+}
+
 function renderPage({ token, connections = [], prefill = {}, error, saved } = {}) {
   const options = connections
     .map((name) => `<option value="${escapeHtml(name)}"></option>`)
@@ -92,9 +153,13 @@ function renderPage({ token, connections = [], prefill = {}, error, saved } = {}
       <datalist id="existingNames">${options}</datalist>
     </label>
     <div class="row">
-      <label>${t("webform.host")}<input name="host" value="${escapeHtml(prefill.host || "127.0.0.1")}" required></label>
-      <label class="corto">${t("webform.port")}<input name="port" type="number" value="${escapeHtml(prefill.port || 3306)}" required min="1" max="65535"></label>
+      <label>${t("webform.host")}<input name="host" value="${escapeHtml(prefill.host || "127.0.0.1")}"></label>
+      <label class="corto">${t("webform.port")}<input name="port" type="number" value="${escapeHtml(prefill.port || 3306)}" min="1" max="65535"></label>
     </div>
+    <label>${t("webform.socketPath")} <span class="opcional">(${t("webform.optional")})</span>
+      <input name="socket_path" value="${escapeHtml(prefill.socketPath || "")}" placeholder="${t("webform.socketPlaceholder")}">
+      <span class="nota">${t("webform.socketHint")}</span>
+    </label>
     <label>${t("webform.user")}<input name="user" value="${escapeHtml(prefill.user || "")}" required></label>
     <label>${t("webform.password")}${prefill.hasPassword ? ` <span class="opcional">(${t("webform.passwordKeep")})</span>` : ""}
       <input name="password" type="password" value="" autocomplete="off" placeholder="${prefill.hasPassword ? "••••••••" : ""}">
@@ -104,8 +169,33 @@ function renderPage({ token, connections = [], prefill = {}, error, saved } = {}
       <input name="database" value="${escapeHtml(prefill.database || "")}" placeholder="${t("webform.leaveEmpty")}">
     </label>
     <label class="check"><input name="ssl" type="checkbox" value="1" ${prefill.ssl ? "checked" : ""}> ${t("webform.ssl")}</label>
-    <button type="submit">${t("webform.save")}</button>
+    <div class="acciones">
+      <button type="submit">${t("webform.save")}</button>
+      <button type="button" id="testConnection">${t("webform.test")}</button>
+    </div>
+    <p id="testStatus" class="nota" role="status" aria-live="polite"></p>
   </form>
+  <script>
+    (() => {
+      const form = document.querySelector("form");
+      const button = document.getElementById("testConnection");
+      const status = document.getElementById("testStatus");
+      const setStatus = (message, kind) => {
+        status.textContent = message;
+        status.className = kind;
+      };
+      button.addEventListener("click", async () => {
+        setStatus(${jsString(t("webform.testing"))}, "nota");
+        try {
+          const response = await fetch("/test", { method: "POST", body: new FormData(form) });
+          const result = await response.json();
+          setStatus(result.message, result.ok ? "ok" : "error");
+        } catch {
+          setStatus(${jsString(t("webform.testNetwork"))}, "error");
+        }
+      });
+    })();
+  </script>
 </main></body></html>`;
 }
 
@@ -130,8 +220,12 @@ input:focus { outline:2px solid #3b82f6; outline-offset:-1px; border-color:#3b82
 button { width:100%; margin-top:8px; padding:11px; background:#3b82f6; color:#fff; border:0;
   border-radius:8px; font-size:14px; font-weight:600; cursor:pointer; }
 button:hover { background:#2f6fd8; }
+.acciones { display:flex; gap:12px; }
+.acciones button { flex:1; }
+.ok { color:#4ade80; }
 .error { color:#f87171; }
 a { color:#60a5fa; }
+label .nota { display:block; margin:6px 0 0; }
 `;
 
 /**
@@ -166,12 +260,21 @@ export function openForm({ prefill = {}, connections = [], onDone, timeoutMs = 6
       req.on("error", reject);
     });
 
+  const responderJson = (res, code, payload) => {
+    res.writeHead(code, {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
+    });
+    res.end(JSON.stringify(payload));
+  };
+
   const responder = (res, code, html) => {
     res.writeHead(code, {
       "Content-Type": "text/html; charset=utf-8",
       "Cache-Control": "no-store",
       "Content-Security-Policy":
-        "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+        "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
       "X-Content-Type-Options": "nosniff",
       "Referrer-Policy": "no-referrer",
     });
@@ -197,57 +300,85 @@ export function openForm({ prefill = {}, connections = [], onDone, timeoutMs = 6
       return;
     }
 
+    if (req.method === "POST" && url.pathname === "/test") {
+      try {
+        const data = new URLSearchParams(await readBody(req));
+        if (data.get("token") !== token) {
+          responderJson(res, 403, { ok: false, message: t("webform.invalidToken") });
+          return;
+        }
+
+        const parsed = parseConnection(data);
+        if (parsed.error) {
+          responderJson(res, 400, { ok: false, message: parsed.error });
+          return;
+        }
+
+        const { creds } = parsed;
+        const connection = await mysql.createConnection({
+          ...(creds.socketPath
+            ? { socketPath: creds.socketPath }
+            : { host: creds.host, port: creds.port }),
+          user: creds.user,
+          password: creds.password,
+          database: creds.database,
+          ssl: creds.ssl && !creds.socketPath ? sslOptions(creds) : undefined,
+          connectTimeout: 10000,
+          multipleStatements: false,
+        });
+        try {
+          const [[info]] = await connection.query(
+            "SELECT VERSION() AS version, DATABASE() AS db, CURRENT_USER() AS user",
+          );
+          responderJson(res, 200, {
+            ok: true,
+            message: t("webform.testOk", {
+              version: info.version,
+              user: info.user,
+              database: info.db || t("common.noDatabase"),
+            }),
+          });
+        } finally {
+          await connection.end().catch(() => {});
+        }
+      } catch (error) {
+        responderJson(res, 200, {
+          ok: false,
+          message: t("webform.testFail", {
+            error: `${error.code ? error.code + ": " : ""}${error.sqlMessage || error.message}`,
+          }),
+        });
+      }
+      return;
+    }
+
     if (req.method === "POST" && url.pathname === "/save") {
       try {
-        const body = await readBody(req);
-        const data = new URLSearchParams(body);
-
+        const data = new URLSearchParams(await readBody(req));
         if (data.get("token") !== token) {
           responder(res, 403, renderPage({ token, connections, prefill, error: t("webform.invalidToken") }));
           return;
         }
 
-        const name = (data.get("name") || "").trim();
-        const nameProblem = validateName(name);
-        if (nameProblem) {
-          responder(res, 400, renderPage({ token, connections, prefill, error: nameProblem }));
+        const parsed = parseConnection(data);
+        if (parsed.error) {
+          responder(
+            res,
+            400,
+            renderPage({
+              token,
+              connections,
+              prefill: { ...prefill, ...parsed.values },
+              error: parsed.error,
+            }),
+          );
           return;
         }
 
-        const port = Number(data.get("port"));
-        if (!Number.isInteger(port) || port < 1 || port > 65535) {
-          responder(res, 400, renderPage({ token, connections, prefill, error: t("webform.badPort") }));
-          return;
-        }
+        upsertConnection(parsed.name, parsed.creds, { activate: true });
+        responder(res, 200, renderPage({ saved: parsed.name }));
 
-        const user = (data.get("user") || "").trim();
-        if (!user) {
-          responder(res, 400, renderPage({ token, connections, prefill, error: t("webform.userRequired") }));
-          return;
-        }
-
-        // Editing an existing connection: a blank password keeps the stored
-        // one. The explicit checkbox is the only way to clear it.
-        const previous = loadStore().connections[name] || null;
-        const typedPassword = data.get("password") || "";
-        const clearPassword = data.get("clear_password") === "1";
-        const password = clearPassword ? "" : typedPassword || previous?.password || "";
-
-        const creds = {
-          ...(previous?.sslCa ? { sslCa: previous.sslCa } : {}),
-          ...(previous?.sslVerify === false ? { sslVerify: false } : {}),
-          host: (data.get("host") || "127.0.0.1").trim(),
-          port: port,
-          user: user,
-          password,
-          database: (data.get("database") || "").trim() || undefined,
-          ssl: data.get("ssl") === "1",
-        };
-
-        upsertConnection(name, creds, { activate: true });
-        responder(res, 200, renderPage({ saved: name }));
-
-        setTimeout(() => finish({ ok: true, name, credentials: creds }), 600);
+        setTimeout(() => finish({ ok: true, name: parsed.name, credentials: parsed.creds }), 600);
       } catch (error) {
         responder(res, 500, renderPage({ token, connections, prefill, error: error.message }));
       }

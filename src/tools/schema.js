@@ -21,39 +21,60 @@ server.registerTool(
     inputSchema: {
       schema: z.string().optional().describe(t("mcp.param.schema")),
       type: z.enum(["all", "table", "view"]).optional().describe(t("mcp.param.tableType")),
+      limit: z.number().int().positive().max(1000).optional().describe(t("mcp.param.limitTables")),
+      offset: z.number().int().min(0).optional().describe(t("mcp.param.offset")),
       connection: z.string().optional().describe(t("mcp.param.connection")),
     },
   },
-  wrap(async ({ schema, type, connection }) => {
+  wrap(async ({ schema, type, limit, offset, connection }) => {
     ctx.requireConfirmation(connection);
-    const { name, creds } = (() => {
-      const n = ctx.resolveConnectionName(connection);
-      return { name: n, creds: ctx.getConnections().get(n) };
-    })();
+    const name = ctx.resolveConnectionName(connection);
+    const target = schema || ctx.getConnections().get(name).database;
 
-    const target = schema || creds.database;
     const params = [];
-    let filter = "";
+    const where = [];
     if (target) {
-      filter = " AND table_schema = ?";
+      where.push("table_schema = ?");
       params.push(target);
+    } else {
+      // No schema selected: list the user schemas only.
+      where.push(`table_schema NOT IN (${SYSTEM_SCHEMA_LIST})`);
     }
-    if (type === "table") filter += " AND table_type = 'BASE TABLE'";
-    else if (type === "view") filter += " AND table_type = 'VIEW'";
+    if (type === "table") where.push("table_type = 'BASE TABLE'");
+    else if (type === "view") where.push("table_type = 'VIEW'");
+    const whereSql = where.join(" AND ");
 
-    const [rows] = await ctx.getPool(name).query(
+    const pageLimit = limit || 200;
+    const pageOffset = offset || 0;
+    const pool = ctx.getPool(name);
+
+    const [[countRow]] = await pool.query(
+      `SELECT COUNT(*) AS total FROM information_schema.tables WHERE ${whereSql}`,
+      params,
+    );
+    const total = Number(countRow?.total ?? 0);
+
+    const [rows] = await pool.query(
       `SELECT table_schema AS dbSchema, table_name AS dbTable, table_type AS dbType,
               engine AS engine, table_rows AS approxRows
          FROM information_schema.tables
-        WHERE table_schema NOT IN ('mysql','information_schema','performance_schema','sys')${filter}
-        ORDER BY table_schema, table_name`,
-      params,
+        WHERE ${whereSql}
+        ORDER BY table_schema, table_name
+        LIMIT ? OFFSET ?`,
+      [...params, pageLimit, pageOffset],
     );
+
+    const hasMore = pageOffset + rows.length < total;
     return text({
       connection: name,
-      total: rows.length,
       schema: target || t("mcp.allSchemas"),
       type: type || "all",
+      total,
+      returned: rows.length,
+      limit: pageLimit,
+      offset: pageOffset,
+      hasMore,
+      nextOffset: hasMore ? pageOffset + rows.length : null,
       tables: sanitize(rows),
     });
   }),

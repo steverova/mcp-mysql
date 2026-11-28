@@ -32,6 +32,8 @@ const transporte = new StdioClientTransport({
     MCP_MYSQL_NO_BROWSER: "1",
     MCP_MYSQL_LANG: "en",
     MCP_MYSQL_STORE: STORE,
+    MCP_MYSQL_SESSION_TTL_SECONDS: "1",
+    MCP_MYSQL_AUDIT_LOG: "off",
   },
 });
 
@@ -183,6 +185,15 @@ check(
   "after confirmation it tries to connect instead of showing the gate",
   afterConfirm.isError && !/confirmed for this session/.test(afterConfirm.txt),
   afterConfirm.txt.slice(0, 70),
+);
+
+// Sliding session TTL: with a 1 s limit, inactivity closes the session.
+await sleep(1300);
+const expired = await callCli("list_tables", {});
+check(
+  "the session confirmation expires after inactivity",
+  expired.isError && /expired after 1 min|expired/i.test(expired.txt),
+  expired.txt.slice(0, 90),
 );
 
 removeConnection("fake");

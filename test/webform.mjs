@@ -78,6 +78,35 @@ const invalidName = await fetch(`${base}/save`, {
 });
 check("POST with invalid name -> 400", invalidName.status === 400, String(invalidName.status));
 
+// Test button endpoint: it validates and connects but never saves.
+const badTokenTest = await fetch(`${base}/test`, {
+  method: "POST",
+  headers: { "content-type": "application/x-www-form-urlencoded" },
+  body: "token=falso&name=x&host=h&port=3306&user=u",
+});
+const badTokenJson = await badTokenTest.json();
+check("POST /test with a foreign token -> 403", badTokenTest.status === 403 && badTokenJson.ok === false);
+
+const failedTest = await fetch(`${base}/test`, {
+  method: "POST",
+  headers: { "content-type": "application/x-www-form-urlencoded" },
+  body: new URLSearchParams({
+    token,
+    name: "ventas",
+    host: "127.0.0.1",
+    port: "1",
+    user: "mcp",
+    password: "x",
+  }).toString(),
+});
+const failedJson = await failedTest.json();
+check(
+  "POST /test reports a failed connection",
+  failedTest.status === 200 && failedJson.ok === false && /refused|connect/i.test(failedJson.message),
+  failedJson.message,
+);
+check("POST /test does not save the connection", !loadStore().connections.ventas);
+
 const good = await fetch(`${base}/save`, {
   method: "POST",
   headers: { "content-type": "application/x-www-form-urlencoded" },
@@ -186,6 +215,41 @@ const clearPassword = await fetch(`${secondEdit.base}/save`, {
 check("clearing the password succeeds", clearPassword.status === 200, String(clearPassword.status));
 await waitFor(secondEdit.done);
 check("clear_password really clears it", loadStore().connections.ventas.password === "", JSON.stringify(loadStore().connections.ventas.password));
+
+// Unix socket connections do not need host/port.
+let resolveSocket;
+const socketDone = new Promise((resolve) => {
+  resolveSocket = resolve;
+});
+const socketForm = await openForm({
+  prefill: { name: "socketdb" },
+  connections: ["ventas"],
+  onDone: (result) => resolveSocket(result),
+});
+const socketToken = new URL(socketForm.url).searchParams.get("token");
+const socketSave = await fetch(`http://127.0.0.1:${socketForm.port}/save`, {
+  method: "POST",
+  headers: { "content-type": "application/x-www-form-urlencoded" },
+  body: new URLSearchParams({
+    token: socketToken,
+    name: "socketdb",
+    host: "",
+    port: "",
+    socket_path: "/tmp/mysql.sock",
+    user: "mcp",
+    password: "x",
+  }).toString(),
+});
+check("saving a socket connection succeeds", socketSave.status === 200, String(socketSave.status));
+await waitFor(socketDone);
+const socketCreds = loadStore().connections.socketdb;
+check(
+  "the socket path is stored with default host/port",
+  socketCreds?.socketPath === "/tmp/mysql.sock" &&
+    socketCreds?.host === "127.0.0.1" &&
+    socketCreds?.port === 3306,
+  JSON.stringify(socketCreds),
+);
 
 fs.rmSync(STORE, { force: true });
 fs.rmSync(URLFILE, { force: true });

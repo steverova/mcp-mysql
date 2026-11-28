@@ -30,6 +30,7 @@ if (process.env.MYSQL_USER) {
     user: process.env.MYSQL_USER,
     password: process.env.MYSQL_PASSWORD || "",
     database: process.env.MYSQL_DATABASE || undefined,
+    socketPath: process.env.MYSQL_SOCKET || undefined,
     ssl: bool(process.env.MYSQL_SSL, false),
     sslCa: process.env.MYSQL_SSL_CA || undefined,
     sslVerify: bool(process.env.MYSQL_SSL_VERIFY, true),
@@ -70,17 +71,19 @@ for (const name of names) {
   }
 
   const activeMarker = name === store.active ? t("doctor.active") : "";
-  console.log(`── ${name}${activeMarker} · ${creds.user}@${creds.host}:${creds.port}/${creds.database || t("common.noDatabase")}`);
+  const where = creds.socketPath ? `unix:${creds.socketPath}` : `${creds.host}:${creds.port}`;
+  console.log(`── ${name}${activeMarker} · ${creds.user}@${where}/${creds.database || t("common.noDatabase")}`);
 
   let connection;
   try {
     connection = await mysql.createConnection({
-      host: creds.host,
-      port: Number(creds.port) || 3306,
+      ...(creds.socketPath
+        ? { socketPath: creds.socketPath }
+        : { host: creds.host, port: Number(creds.port) || 3306 }),
       user: creds.user,
       password: creds.password,
       database: creds.database || undefined,
-      ssl: creds.ssl ? sslOptions(creds) : undefined,
+      ssl: creds.ssl && !creds.socketPath ? sslOptions(creds) : undefined,
       connectTimeout: 10000,
       multipleStatements: false,
     });

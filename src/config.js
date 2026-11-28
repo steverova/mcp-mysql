@@ -35,4 +35,8 @@ export const CONFIG = {
   writeTimeout: envInt(process.env.MYSQL_WRITE_TIMEOUT_MS, 0, 0),
   /** TLS certificate verification is on unless MYSQL_SSL_VERIFY=false. */
   sslVerify: bool(process.env.MYSQL_SSL_VERIFY, true),
+  /** Sliding session confirmation TTL; 0 disables expiry. */
+  sessionTtl: envInt(process.env.MCP_MYSQL_SESSION_TTL_SECONDS, 1800, 0),
+  /** Rotate the audit log at this size; 0 disables rotation. */
+  auditMaxBytes: envInt(process.env.MCP_MYSQL_AUDIT_MAX_BYTES, 5 * 1024 * 1024, 0),
 };

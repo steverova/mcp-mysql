@@ -296,5 +296,19 @@
   "wizard.field.passwordKeep": "Password (leave blank to keep the saved one)",
   "opencode.version": "Config format",
   "opencode.liveReload": "OpenCode applies config changes live; no restart needed.",
-  "opencode.legacyRemoved": "removed the legacy server entry from the deprecated location"
+  "opencode.legacyRemoved": "removed the legacy server entry from the deprecated location",
+  "mcp.param.limitTables": "Maximum tables per page (default 200, max 1000).",
+  "mcp.param.offset": "Rows to skip before the first result (default 0).",
+  "mcp.param.socket": "Unix socket path (e.g. /var/run/mysqld/mysqld.sock). Host and port are ignored when set.",
+  "webform.socketPath": "Unix socket",
+  "webform.socketPlaceholder": "/var/run/mysqld/mysqld.sock",
+  "webform.socketHint": "When set, host and port are ignored.",
+  "webform.test": "Test connection",
+  "webform.testing": "Testing...",
+  "webform.testOk": "Connected: MySQL {version}, user {user}, database {database}.",
+  "webform.testFail": "Connection failed: {error}",
+  "webform.testNetwork": "Could not reach the local form server.",
+  "wizard.field.socket": "Unix socket (optional, e.g. /var/run/mysqld/mysqld.sock)",
+  "mcp.gate.expired": "The confirmation for {name} expired after {minutes} min without activity. Ask the user to confirm it again.",
+  "bin.audit": "audit"
 }

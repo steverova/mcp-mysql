@@ -20,6 +20,7 @@ import mysql from "mysql2/promise";
 import fs from "node:fs";
 import paquete from "../package.json" with { type: "json" };
 import { loadStore, storePath, upsertConnection } from "./store.js";
+import { audit } from "./audit.js";
 import { openForm } from "./webform.js";
 import { isEntryPoint } from "./cli-util.js";
 import { t } from "./i18n.js";
@@ -45,6 +46,7 @@ let connections = new Map();
 let activeName = "";
 let confirmed = false;
 let confirmedFor = "";
+let confirmedAt = 0;
 // Once this window picks a connection, it stops following the shared default.
 let sessionChose = false;
 let activeFormOpen = false;
@@ -52,8 +54,10 @@ let activeFormOpen = false;
 /** name -> { key, pool } */
 const pools = new Map();
 
-const describeConnection = (c) =>
-  `${c.user}@${c.host}:${Number(c.port) || 3306}/${c.database || t("common.noDatabase")}`;
+const describeConnection = (c) => {
+  const where = c.socketPath ? `unix:${c.socketPath}` : `${c.host}:${Number(c.port) || 3306}`;
+  return `${c.user}@${where}/${c.database || t("common.noDatabase")}`;
+};
 
 function profileFromEnv() {
   if (!process.env.MYSQL_USER) return null;
@@ -63,6 +67,7 @@ function profileFromEnv() {
     user: process.env.MYSQL_USER,
     password: process.env.MYSQL_PASSWORD || "",
     database: process.env.MYSQL_DATABASE || undefined,
+    socketPath: process.env.MYSQL_SOCKET || undefined,
     ssl: bool(process.env.MYSQL_SSL, false),
     sslCa: process.env.MYSQL_SSL_CA || undefined,
     sslVerify: bool(process.env.MYSQL_SSL_VERIFY, true),
@@ -110,10 +115,7 @@ function watchStore() {
     fs.watchFile(storePath(), { interval: 1000 }, (current, previous) => {
       if (current.mtimeMs === previous.mtimeMs) return;
       reloadConnections();
-      if (confirmedFor !== activeName) {
-        confirmed = false;
-        confirmedFor = "";
-      }
+      if (confirmedFor !== activeName) setConfirmation(null);
       console.error(
         `[mcp-mysql] store reloaded externally -> active=${activeName || "-"} connections=${[...connections.keys()].join(",") || "(none)"}`,
       );
@@ -149,12 +151,14 @@ function getPool(solicitado) {
     pools.set(name, {
       key,
       pool: mysql.createPool({
-        host: creds.host,
-        port: Number(creds.port) || 3306,
+        // Unix socket takes precedence over host/port when configured.
+        ...(creds.socketPath
+          ? { socketPath: creds.socketPath }
+          : { host: creds.host, port: Number(creds.port) || 3306 }),
         user: creds.user,
         password: creds.password,
         database: creds.database || undefined,
-        ssl: creds.ssl ? sslOptions(creds) : undefined,
+        ssl: creds.ssl && !creds.socketPath ? sslOptions(creds) : undefined,
         waitForConnections: true,
         connectionLimit: 4,
         maxIdle: 4,
@@ -203,6 +207,7 @@ async function openConnectionForm({ prefill, name } = {}) {
           user: existing.user,
           database: existing.database,
           ssl: Boolean(existing.ssl),
+          socketPath: existing.socketPath,
           hasPassword: Boolean(existing.password),
         }
       : {};
@@ -215,9 +220,12 @@ async function openConnectionForm({ prefill, name } = {}) {
         activeForm = null;
         if (result.ok) {
           activeName = result.name;
-          confirmed = true;
-          confirmedFor = result.name;
+          setConfirmation(result.name);
           reloadConnections();
+          audit("connection.saved", {
+            name: result.name,
+            target: describeConnection(result.credentials),
+          });
           console.error(
             `[mcp-mysql] ${t("mcp.form.saved", { name: result.name, target: describeConnection(result.credentials) })}`,
           );
@@ -249,12 +257,34 @@ async function openConnectionForm({ prefill, name } = {}) {
  * data operation runs. That way the agent cannot start
  * querying "the one that was left selected" without warning which it is.
  */
+function setConfirmation(name) {
+  confirmed = Boolean(name);
+  confirmedFor = name || "";
+  confirmedAt = name ? Date.now() : 0;
+}
+
 function requireConfirmation(connection) {
   if (!connections.size) return;
 
   const target = connection ? resolveConnectionName(connection) : activeName;
   if (!target) return;
-  if (confirmed && confirmedFor === target) return;
+
+  if (confirmed && confirmedFor === target) {
+    // Sliding TTL: activity keeps the session alive, inactivity closes it.
+    if (CONFIG.sessionTtl > 0 && Date.now() - confirmedAt > CONFIG.sessionTtl * 1000) {
+      setConfirmation(null);
+      throw new UserError(
+        t("mcp.gate.expired", {
+          name: target,
+          minutes: Math.max(1, Math.round(CONFIG.sessionTtl / 60)),
+        }) +
+          "\n\n" +
+          t("mcp.gate.body", { name: target }),
+      );
+    }
+    confirmedAt = Date.now();
+    return;
+  }
 
   const creds = connections.get(target);
   throw new UserError(
@@ -319,10 +349,8 @@ const ctx = {
     activeName = name || "";
   },
   isConfirmed: () => confirmed,
-  setConfirmation: (name) => {
-    confirmed = Boolean(name);
-    confirmedFor = name || "";
-  },
+  getConfirmedAt: () => confirmedAt,
+  setConfirmation,
   getFormState: () => ({ open: activeFormOpen, url: activeForm?.url || null }),
   resolveConnectionName,
   describeConnection,

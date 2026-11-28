@@ -17,11 +17,16 @@
  */
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const AUDIT = path.join(os.tmpdir(), "mcp-mysql-test", "live-audit.jsonl");
+fs.mkdirSync(path.dirname(AUDIT), { recursive: true });
+fs.rmSync(AUDIT, { force: true });
+process.env.MCP_MYSQL_AUDIT_LOG = AUDIT;
 
 if (!process.env.MYSQL_USER && !process.env.MCP_MYSQL_STORE) {
   console.log("Skipped: set MYSQL_USER/MYSQL_PASSWORD/MYSQL_DATABASE or MCP_MYSQL_STORE.");
@@ -95,6 +100,12 @@ try {
 
   const confirmed = await call("confirm_connection", {});
   check("confirm_connection opens the session", !confirmed.isError && confirmed.json().confirmed === true);
+  const info = await call("connection_info", {});
+  check(
+    "connection_info exposes the session TTL",
+    Number.isFinite(info.json().limits?.sessionTtlSeconds),
+    String(info.json().limits?.sessionTtlSeconds),
+  );
 
   // Inspección.
   const databases = (await call("list_databases")).json();
@@ -208,6 +219,28 @@ try {
   // Triggers y eventos: DDL y exports (con una tabla propia del test).
   const table = await write("CREATE TABLE mcp_live_t (id INT PRIMARY KEY, v INT NULL)");
   check("CREATE TABLE works", !table.isError, table.txt.slice(0, 70));
+
+  const pageOne = await call("list_tables", { limit: 1, offset: 0 });
+  const pageTwo = await call("list_tables", { limit: 1, offset: 1 });
+  check(
+    "list_tables paginates",
+    pageOne.json().total >= 3 &&
+      pageOne.json().returned === 1 &&
+      pageOne.json().hasMore === true &&
+      pageOne.json().nextOffset === 1 &&
+      pageOne.json().tables?.[0]?.dbTable !== pageTwo.json().tables?.[0]?.dbTable,
+    JSON.stringify({
+      total: pageOne.json().total,
+      returned: pageOne.json().returned,
+      hasMore: pageOne.json().hasMore,
+    }),
+  );
+  const systemPage = await call("list_tables", { schema: "information_schema", limit: 1 });
+  check(
+    "list_tables can target a system schema explicitly",
+    !systemPage.isError && systemPage.json().total > 0 && systemPage.json().schema === "information_schema",
+    String(systemPage.json().total),
+  );
 
   const trigger = await write(
     "CREATE TRIGGER mcp_live_trg BEFORE INSERT ON mcp_live_t FOR EACH ROW SET NEW.v = 7",
@@ -534,6 +567,42 @@ try {
   } finally {
     await timeoutClient.close();
   }
+
+  // The web form test button uses the same credentials without saving.
+  if (process.env.MYSQL_USER) {
+    const { openForm } = await import("../src/webform.js");
+    const form = await openForm({
+      prefill: { name: "env" },
+      connections: [],
+      onDone: () => {},
+      timeoutMs: 30000,
+    });
+    try {
+      const formToken = new URL(form.url).searchParams.get("token");
+      const response = await fetch(`http://127.0.0.1:${form.port}/test`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          token: formToken,
+          name: "env",
+          host: process.env.MYSQL_HOST || "127.0.0.1",
+          port: process.env.MYSQL_PORT || "3306",
+          user: process.env.MYSQL_USER,
+          password: process.env.MYSQL_PASSWORD || "",
+          database: process.env.MYSQL_DATABASE || "",
+          ssl: process.env.MYSQL_SSL === "true" ? "1" : "",
+        }).toString(),
+      });
+      const result = await response.json();
+      check(
+        "the web form can test the connection",
+        response.status === 200 && result.ok === true && /MySQL/.test(result.message || ""),
+        String(result.message).slice(0, 90),
+      );
+    } finally {
+      form.close();
+    }
+  }
 } finally {
   for (const sql of cleanup) {
     const proposal = await call("propose_write", { sql, reason: "live test cleanup" });
@@ -548,6 +617,15 @@ try {
   } else {
     console.log("OK   cleanup left nothing behind");
   }
+
+  const auditText = fs.existsSync(AUDIT) ? fs.readFileSync(AUDIT, "utf8") : "";
+  check("the audit log records executed writes", auditText.includes('"event":"write.executed"'), auditText.slice(0, 90));
+  check("the audit log records executed scripts", auditText.includes('"event":"script.executed"'), auditText.slice(0, 90));
+  check(
+    "the audit log never records the password",
+    !process.env.MYSQL_PASSWORD || !auditText.includes(process.env.MYSQL_PASSWORD),
+  );
+  fs.rmSync(AUDIT, { force: true });
 
   await cliente.close();
   console.log("");

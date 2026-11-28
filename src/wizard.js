@@ -292,11 +292,13 @@ if (!user) {
   process.exit(1);
 }
 
+const socketPath = await ask(t("wizard.field.socket"), existing.socketPath || "");
 const password = await askSecret(
   saved?.password ? t("wizard.field.passwordKeep") : t("wizard.field.password"),
 );
 const database = await ask(t("wizard.field.database"), existing.database || "");
 const ssl = await askYesNo(t("wizard.field.ssl"), Boolean(existing.ssl));
+const effectivePassword = password || saved?.password || "";
 
 const creds = {
   ...(saved?.sslCa ? { sslCa: saved.sslCa } : {}),
@@ -305,21 +307,21 @@ const creds = {
   port: port,
   user: user,
   // Blank means "keep the stored password" when editing an existing name.
-  password: password || saved?.password || "",
+  password: effectivePassword,
   database: database || undefined,
   ssl,
+  ...(socketPath ? { socketPath } : {}),
 };
 
 console.log("");
 if (await askYesNo(t("wizard.testNow"), true)) {
   try {
     const connection = await mysql.createConnection({
-      host,
-      port: port,
+      ...(socketPath ? { socketPath } : { host, port }),
       user: user,
-      password: password,
+      password: effectivePassword,
       database: database || undefined,
-      ssl: ssl ? sslOptions(saved || {}) : undefined,
+      ssl: ssl && !socketPath ? sslOptions(saved || {}) : undefined,
       connectTimeout: 10000,
       multipleStatements: false,
     });
@@ -346,7 +348,8 @@ setActiveConnection(name);
 
 console.log("");
 console.log(ok(t("wizard.saved", { name })));
-console.log(dim(`  ${user}@${host}:${port}/${database || noDatabase()}${ssl ? " [TLS]" : ""}`));
+const where = socketPath ? `unix:${socketPath}` : `${host}:${port}`;
+console.log(dim(`  ${user}@${where}/${database || noDatabase()}${ssl && !socketPath ? " [TLS]" : ""}`));
 console.log(dim("  " + t("wizard.applyHint")));
 
 rl.close();

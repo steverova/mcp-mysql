@@ -296,5 +296,19 @@
   "wizard.field.passwordKeep": "Contraseña (vacía para conservar la guardada)",
   "opencode.version": "Formato de configuración",
   "opencode.liveReload": "OpenCode aplica los cambios de configuración en caliente; no hace falta reiniciar.",
-  "opencode.legacyRemoved": "eliminada la entrada legacy de la ubicación obsoleta"
+  "opencode.legacyRemoved": "eliminada la entrada legacy de la ubicación obsoleta",
+  "mcp.param.limitTables": "Máximo de tablas por página (por defecto 200, máximo 1000).",
+  "mcp.param.offset": "Filas a saltar antes del primer resultado (por defecto 0).",
+  "mcp.param.socket": "Ruta del socket Unix (p. ej. /var/run/mysqld/mysqld.sock). Si se indica, se ignoran host y puerto.",
+  "webform.socketPath": "Socket Unix",
+  "webform.socketPlaceholder": "/var/run/mysqld/mysqld.sock",
+  "webform.socketHint": "Si se indica, se ignoran host y puerto.",
+  "webform.test": "Probar conexión",
+  "webform.testing": "Probando...",
+  "webform.testOk": "Conectado: MySQL {version}, usuario {user}, base {database}.",
+  "webform.testFail": "No se pudo conectar: {error}",
+  "webform.testNetwork": "No se pudo contactar con el servidor local del formulario.",
+  "wizard.field.socket": "Socket Unix (opcional, p. ej. /var/run/mysqld/mysqld.sock)",
+  "mcp.gate.expired": "La confirmación de {name} caducó tras {minutes} min sin actividad. Pide al usuario que la confirme de nuevo.",
+  "bin.audit": "auditoría"
 }

@@ -114,7 +114,9 @@ switch (command) {
 
   case "path": {
     const { storePath, hasStoredConnections } = await import("../src/store.js");
+    const { auditPath } = await import("../src/audit.js");
     console.log(storePath());
+    console.log(`${t("bin.audit")}: ${auditPath() || t("common.none")}`);
     if (!hasStoredConnections()) console.log(dim(t("bin.pathMissing")));
     break;
   }
