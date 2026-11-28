@@ -108,14 +108,15 @@ Any data tool accepts `connection` to target another connection without switchin
 
 Each OpenCode window keeps its own active connection. `mysql-mcp use` only changes the **default for
 new windows**; a window that already confirmed keeps working with its own. Restart a window to pick
-up a new default.
+up a new default. The confirmation expires after 30 min of inactivity by default
+(`MCP_MYSQL_SESSION_TTL_SECONDS`, sliding); activity keeps it alive.
 
 ## Tools
 
 | Tool | Writes? |
 |---|---|
 | `connection_info`, `list_connections` | No |
-| `list_databases`, `list_tables`, `describe_table`, `search_schema` | No |
+| `list_databases`, `list_tables` (paged with `limit`/`offset`), `describe_table`, `search_schema` | No |
 | `list_routines`, `show_create`, `export_schema`, `explain_query` | No |
 | `validate_sql` (`PREPARE` + `EXPLAIN`: checks without running) | No |
 | `query_read` (`SELECT`/`SHOW`/`DESCRIBE`/`EXPLAIN`, `READ ONLY`) | No |
@@ -133,6 +134,7 @@ search_schema({ term: "factura" })  tables, columns, routines and triggers by na
 describe_table                       columns, indexes, foreign keys
 show_create({ type, name })          exact DDL of table/view/procedure/function/trigger/event
 export_schema                        the whole schema as one runnable script
+list_tables({ type, limit, offset })  tables/views, paged (total + hasMore)
 explain_query({ sql, analyze })      plan + hints (full scan, no index, filesort)
 validate_sql({ sql })                syntax, tables, columns and the plan: nothing runs
 ```
@@ -197,7 +199,16 @@ user (`SELECT, INSERT, UPDATE, DELETE` on your schema only), or skip the file en
 TLS certificates are **verified** by default. For a self-signed server set `MYSQL_SSL_VERIFY=false`
 (or `sslVerify:false` in the connection) and pin the CA with `MYSQL_SSL_CA` (PEM text or a path).
 `MYSQL_WRITE_ENABLED=false` makes everything read-only, and `MYSQL_QUERY_TIMEOUT_MS` (30 s by
-default) cancels runaway reads.
+default) cancels runaway reads. A Unix socket can be used instead of host/port with `MYSQL_SOCKET`
+(or the socket field in the form); TLS is verified by default.
+
+### Audit log
+
+Every proposed/executed write, script and connection change is appended to a JSONL file next to the
+connections file (`audit.jsonl`). Override it with `MCP_MYSQL_AUDIT_LOG=/path/audit.jsonl`, rotate
+with `MCP_MYSQL_AUDIT_MAX_BYTES` (5 MB by default, keeps one backup), or disable it with
+`MCP_MYSQL_AUDIT_LOG=off`. Passwords are never logged; statements are, so a literal can contain
+sensitive data. `connection_info` returns the audit path.
 
 ## Language
 
@@ -213,7 +224,7 @@ Only needed if you want to modify the code:
 ```bash
 npm install
 npm link          # same `mysql-mcp` command, running on Node
-npm run test:all    # config, i18n, classifier, protocol, store, form and OpenCode config: no MySQL needed
+npm run test:all    # config, i18n, audit, classifier, protocol, store, form and OpenCode config: no MySQL needed
 npm run test:live   # integration against a real database (views, routines, EXPLAIN; cleans up)
 npm run test:docker # starts MySQL 8.4 in Docker, runs test:live and removes it
 npm run build       # rebuild the binary for your platform

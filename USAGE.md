@@ -87,7 +87,9 @@ mysql-mcp add sales         # same, with the name "sales" prefilled
 mysql-mcp add --tui         # no browser, terminal wizard
 ```
 
-Fill in **name**, host, port, user, password, database (optional) and TLS. Then:
+Fill in **name**, host, port, user, password, database (optional), TLS and, on macOS/Linux, an
+optional Unix socket (when set, host and port are ignored). The **Test connection** button checks the
+credentials without saving them. Then:
 
 ```powershell
 mysql-mcp status            # which one is selected?
@@ -187,7 +189,8 @@ connection that was left selected. You answer:
 - "use production" → it switches with `use_connection`, then asks again and only confirms after you
   agree (`confirm_connection`). Switching does not open the data session on its own.
 
-It is asked once per process; restarting OpenCode asks again.
+It is asked once per process; restarting OpenCode asks again. The confirmation expires after 30 min
+of inactivity by default (`MCP_MYSQL_SESSION_TTL_SECONDS`), and any data operation renews it.
 
 ### Phrases that work
 
@@ -254,6 +257,7 @@ query_read("SELECT * INTO OUTFILE '...'")  → write attempt
 | `show_create` | the exact DDL of a table, view, procedure, function, trigger or event |
 | `list_routines` | procedures, functions, triggers and events, with definer and dates |
 | `export_schema` | the whole schema as one runnable script (`DELIMITER ;;` included) |
+| `list_tables` | paged with `limit`/`offset`; returns total, hasMore and nextOffset |
 | `explain_query` | plan plus hints: full scan, no index, filesort, temporary, join buffer |
 | `validate_sql` | checks a statement with `PREPARE` **without running it**, plus its plan |
 
@@ -392,11 +396,18 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON your_db.* TO 'mcp'@'%';
 |---|---|---|
 | `MYSQL_USER` / `MYSQL_PASSWORD` | empty | If set, they create the `env` connection and win over the file |
 | `MYSQL_HOST` / `MYSQL_PORT` | `127.0.0.1` / `3306` | Server for the `env` connection |
+| `MYSQL_SOCKET` | empty | Unix socket; when set, host/port are ignored |
+| `MYSQL_SSL` / `MYSQL_SSL_VERIFY` | `false` / `true` | TLS and certificate verification |
+| `MYSQL_SSL_CA` | empty | CA PEM text or path, for self-signed servers |
 | `MYSQL_PROMPT_ON_START` | `true` | Opens the form at startup if there are no connections |
 | `MYSQL_MAX_ROWS` | `200` | Maximum rows per query |
+| `MYSQL_MAX_SCRIPT_STATEMENTS` | `100` | Maximum statements per script |
 | `MYSQL_WRITE_ENABLED` | `true` | `false` = read-only even with a valid token |
 | `MYSQL_CONFIRM_TTL_SECONDS` | `300` | Write token lifetime |
 | `MYSQL_CONNECT_TIMEOUT_MS` | `10000` | Connection timeout |
+| `MYSQL_QUERY_TIMEOUT_MS` / `MYSQL_WRITE_TIMEOUT_MS` | `30000` / `0` | Cancels slow reads / writes |
+| `MCP_MYSQL_SESSION_TTL_SECONDS` | `1800` | Sliding confirmation TTL; `0` disables |
+| `MCP_MYSQL_AUDIT_LOG` / `MCP_MYSQL_AUDIT_MAX_BYTES` | next to the store / `5 MB` | Audit log path and rotation |
 | `MCP_MYSQL_STORE` | default path | Alternative connections file |
 | `MCP_MYSQL_LANG` | OS locale | Forces `es` or `en` |
 
@@ -427,11 +438,20 @@ More than 5 minutes passed or it was already used. Ask for the operation again.
 `mysql-mcp remove --all` and create them again.
 
 **The new tools do not show up in OpenCode**
-Restart OpenCode: the MCP server is loaded at startup.
+OpenCode V2 reloads the config and MCP servers automatically; on V1 restart OpenCode.
 
 ---
 
-## 10. Quick reference
+## 10. Audit log
+
+Writes, scripts and connection changes are appended to `audit.jsonl` next to the connections file
+(`connection_info` shows the exact path). Use `MCP_MYSQL_AUDIT_LOG=/path/audit.jsonl` to move it,
+`MCP_MYSQL_AUDIT_MAX_BYTES` to rotate it (5 MB, one backup) and `MCP_MYSQL_AUDIT_LOG=off` to disable
+it. The log never contains passwords.
+
+---
+
+## 11. Quick reference
 
 ```powershell
 # Day to day
