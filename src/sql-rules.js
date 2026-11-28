@@ -50,6 +50,9 @@ export function isRoutineDefinition(sql) {
   return /(?:^|[\s;])end\s*(?:[A-Za-z_]\w*)?$/i.test(body);
 }
 
+/** Canonical form used for the confirmation hash and for display. */
+export const normalizar = normalizeSql;
+
 /** "read" | "write", o lanza UserError. */
 export function classify(rawSql) {
   if (typeof rawSql !== "string" || !rawSql.trim()) {
