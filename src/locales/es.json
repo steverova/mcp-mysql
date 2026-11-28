@@ -296,6 +296,5 @@
   "wizard.field.passwordKeep": "Contraseña (vacía para conservar la guardada)",
   "opencode.version": "Formato de configuración",
   "opencode.liveReload": "OpenCode aplica los cambios de configuración en caliente; no hace falta reiniciar.",
-  "opencode.legacyRemoved": "eliminada la entrada legacy de la ubicación obsoleta",
-  "opencode.finalRestart": "Reinicia OpenCode para que cargue el servidor."
+  "opencode.legacyRemoved": "eliminada la entrada legacy de la ubicación obsoleta"
 }

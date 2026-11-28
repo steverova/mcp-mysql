@@ -296,6 +296,5 @@
   "wizard.field.passwordKeep": "Password (leave blank to keep the saved one)",
   "opencode.version": "Config format",
   "opencode.liveReload": "OpenCode applies config changes live; no restart needed.",
-  "opencode.legacyRemoved": "removed the legacy server entry from the deprecated location",
-  "opencode.finalRestart": "Restart OpenCode so it loads the server."
+  "opencode.legacyRemoved": "removed the legacy server entry from the deprecated location"
 }
