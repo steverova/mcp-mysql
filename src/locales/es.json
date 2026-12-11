@@ -3,7 +3,7 @@
   "common.no": "no",
   "common.none": "(ninguno)",
   "common.noDatabase": "(sin base)",
-  "bin.help": "  mysql-mcp                     arranca el servidor MCP (stdio, lo usa OpenCode)\n  mysql-mcp status              muestra la BD seleccionada ahora mismo\n  mysql-mcp list                lista todas las conexiones\n  mysql-mcp add [nombre]        crea o edita una conexión (abre el navegador)\n  mysql-mcp add --tui           igual, pero con el asistente de terminal\n  mysql-mcp form                abre el formulario sin más\n  mysql-mcp use [nombre]        activa una conexión (sin nombre: selector)\n  mysql-mcp remove [nombre]     elimina una (sin nombre: selector)\n  mysql-mcp remove --all        elimina todas\n  mysql-mcp doctor [--all]      prueba las conexiones\n  mysql-mcp opencode            registra el MCP en OpenCode (sin editar JSON)\n  mysql-mcp path                dónde se guardan las conexiones\n  mysql-mcp help                esta ayuda",
+  "bin.help": "  mysql-mcp                     arranca el servidor MCP (stdio, lo usa OpenCode)\n  mysql-mcp status              muestra la BD seleccionada ahora mismo\n  mysql-mcp list                lista todas las conexiones\n  mysql-mcp add [nombre]        crea o edita una conexión (abre el navegador)\n  mysql-mcp add --tui           igual, pero con el asistente de terminal\n  mysql-mcp form                abre el formulario sin más\n  mysql-mcp use [nombre]        activa una conexión (sin nombre: selector)\n  mysql-mcp remove [nombre]     elimina una (sin nombre: selector)\n  mysql-mcp remove --all        elimina todas\n  mysql-mcp doctor [--all]      prueba las conexiones\n  mysql-mcp kiro                registra el MCP en Kiro (sin editar JSON)\n  mysql-mcp opencode            registra el MCP en OpenCode (sin editar JSON)\n  mysql-mcp path                dónde se guardan las conexiones\n  mysql-mcp help                esta ayuda",
   "bin.examples": "  mysql-mcp add ventas\n  mysql-mcp status\n  mysql-mcp use ventas\n  mysql-mcp doctor --all\n  mysql-mcp remove produccion",
   "bin.unknown": "Comando desconocido: {command}",
   "bin.pathMissing": "(todavía no existe: crea una con `mysql-mcp add`)",
@@ -310,5 +310,10 @@
   "webform.testNetwork": "No se pudo contactar con el servidor local del formulario.",
   "wizard.field.socket": "Socket Unix (opcional, p. ej. /var/run/mysqld/mysqld.sock)",
   "mcp.gate.expired": "La confirmación de {name} caducó tras {minutes} min sin actividad. Pide al usuario que la confirme de nuevo.",
-  "bin.audit": "auditoría"
+  "bin.audit": "auditoría",
+  "kiro.added": "añadida la entrada del servidor a Kiro",
+  "kiro.updated": "actualizada la entrada del servidor en Kiro",
+  "kiro.askAgain": "{key} quitada de autoApprove (Kiro preguntará antes de ejecutarla)",
+  "kiro.invalidJson": "{file} no es JSON válido. Edítalo a mano, o usa --project con un archivo limpio.",
+  "kiro.restart": "Reinicia kiro-cli (o ejecuta /mcp) para que cargue el servidor."
 }

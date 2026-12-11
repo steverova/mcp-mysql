@@ -16,6 +16,7 @@ import { runWizard } from "../src/wizard.js";
 import { runDoctor } from "../src/doctor.js";
 import { runForm } from "../src/form.js";
 import { runOpenCode } from "../src/opencode.js";
+import { runKiro } from "../src/kiro.js";
 import { t } from "../src/i18n.js";
 
 const version = paquete.version;
@@ -104,6 +105,10 @@ switch (command) {
   case "test":
   case "check":
     await runDoctor(remaining);
+    break;
+
+  case "kiro":
+    await runKiro(remaining);
     break;
 
   case "opencode":
