@@ -52,7 +52,22 @@ mysql-mcp version
 > **Tests:** `npm run test:all` needs no database. `npm run test:docker` starts a disposable MySQL
 > 8.4 container, runs the live suite against it and removes everything afterwards.
 
-Then register the server in OpenCode. No JSON editing needed:
+Then register the server in Kiro (kiro-cli / IDE). No JSON editing needed:
+
+```powershell
+mysql-mcp kiro            # global: ~/.kiro/settings/mcp.json
+mysql-mcp kiro --project  # only for the current project: .kiro/settings/mcp.json
+mysql-mcp kiro --dry-run  # show what it would change
+```
+
+It writes `mcpServers.mysql` and puts only the read tools and `propose_*` in `autoApprove`, so Kiro
+still asks before `confirm_write`, `confirm_script`, `confirm_connection`, `use_connection`,
+`save_connection`, `remove_connection` and `reset_credentials`. Your own `autoApprove` entries, `env`
+and other servers are preserved, a `mcp.json.bak-<date>` backup is written, and nothing changes if it
+was already there. Restart kiro-cli or run `/mcp` to load it. A custom Kiro agent needs
+`"includeMcpJson": true` (or its own `mcpServers` entry) to see the server.
+
+Or register it in OpenCode instead:
 
 ```powershell
 mysql-mcp opencode            # OpenCode global config
@@ -155,6 +170,7 @@ download → place → (PATH) → mysql-mcp add → mysql-mcp doctor → mysql-m
 | `mysql-mcp doctor` | Test the active connection |
 | `mysql-mcp doctor --all` | Test all of them |
 | `mysql-mcp doctor --name sales` | Test a specific one |
+| `mysql-mcp kiro` | Register the MCP in Kiro |
 | `mysql-mcp opencode` | Register the MCP in OpenCode |
 | `mysql-mcp path` | Path of the connections file |
 | `mysql-mcp help` | Help |
@@ -436,6 +452,9 @@ More than 5 minutes passed or it was already used. Ask for the operation again.
 
 **"The connections file is corrupt"**
 `mysql-mcp remove --all` and create them again.
+
+**The tools do not show up in Kiro**
+Run `mysql-mcp kiro` again, then restart kiro-cli or run `/mcp`. In a custom agent, set `"includeMcpJson": true`.
 
 **The new tools do not show up in OpenCode**
 OpenCode V2 reloads the config and MCP servers automatically; on V1 restart OpenCode.

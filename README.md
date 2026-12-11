@@ -1,6 +1,6 @@
 # mcp-mysql
 
-MySQL MCP server for OpenCode: **multiple named connections**, free reads, and writes that always
+MySQL MCP server for Kiro and OpenCode: **multiple named connections**, free reads, and writes that always
 require confirmation. Cross-platform, no native dependencies.
 
 ## Install (binary, recommended)
@@ -47,6 +47,7 @@ export PATH="$HOME/.local/bin:$PATH"                    # add to ~/.zshrc or ~/.
 ```bash
 mysql-mcp add          # create the first connection (opens the browser)
 mysql-mcp doctor       # verify it connects
+mysql-mcp kiro         # register the MCP in Kiro (kiro-cli / IDE)
 mysql-mcp opencode     # register the MCP in OpenCode
 ```
 
@@ -75,6 +76,7 @@ Answer yes and it calls `confirm_connection`. Nothing runs before you confirm.
 | `mysql-mcp use [name]` | Activate one (no name: picker) |
 | `mysql-mcp remove [name]` | Delete one (no name: picker) |
 | `mysql-mcp doctor [--all]` | Test connections |
+| `mysql-mcp kiro` | Register in Kiro (kiro-cli / IDE); `--project`, `--dry-run` |
 | `mysql-mcp opencode` | Register in OpenCode; `--project`, `--dry-run`, `--v1` / `--v2` to force the format |
 | `mysql-mcp path` | Where connections are stored |
 
@@ -83,6 +85,18 @@ Answer yes and it calls `confirm_connection`. Nothing runs before you confirm.
 On OpenCode V2 the registration writes the server under `mcp.servers.mysql` with `codemode: false`
 (tools exposed directly, matching the permission rules) and a 120 s execution timeout. Remove
 `codemode` from the entry if you prefer Code Mode.
+
+## In Kiro
+
+```bash
+mysql-mcp kiro            # ~/.kiro/settings/mcp.json
+mysql-mcp kiro --project  # .kiro/settings/mcp.json of the current project
+```
+
+It writes `mcpServers.mysql` and puts only the read tools and `propose_*` in `autoApprove`. Kiro asks
+before every `confirm_*`, `use_connection`, `save_connection`, `remove_connection` and `reset_credentials`
+call, and the command removes them from `autoApprove` if you added them. Restart kiro-cli or run `/mcp`.
+In a custom agent, set `"includeMcpJson": true` or declare the server in its `mcpServers`.
 
 ## In OpenCode
 
